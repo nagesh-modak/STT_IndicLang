@@ -6,6 +6,9 @@ data class LanguageOption(
 ) {
     override fun toString(): String = label
 
+    val deviceCode: String
+        get() = if (code == "od-IN") "or-IN" else code
+
     companion object {
         val supported = listOf(
             LanguageOption("Automatic detection", "unknown"),

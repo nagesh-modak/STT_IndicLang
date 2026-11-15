@@ -1,10 +1,17 @@
 <resources>
-    <string name="app_name">Sarvam Speech to Text</string>
-    <string name="title">Speech to text</string>
-    <string name="subtitle">Record up to 30 seconds and transcribe with Sarvam AI</string>
+    <string name="app_name">Indic Call &amp; Captions</string>
+    <string name="title">Indic Call &amp; Captions</string>
+    <string name="subtitle">Call, caption conversations, and transcribe Indian languages</string>
+    <string name="engine_sarvam">Transcription engine: Sarvam AI</string>
+    <string name="engine_free">Transcription engine: free device speech recognition</string>
+    <string name="call_section_title">Call someone</string>
+    <string name="phone_number_hint">Phone number</string>
+    <string name="open_phone_dialer">Open phone dialer</string>
+    <string name="call_caption_limit">Calls open in your phone app. Android does not expose the other caller’s audio to ordinary apps, so same-device call captions require a VoIP or captioning service.</string>
+    <string name="captions_section_title">Live captions &amp; transcription</string>
     <string name="language_label">Spoken language</string>
     <string name="mode_label">Output mode</string>
-    <string name="ready">Ready to record</string>
+    <string name="ready">Ready</string>
     <string name="record">Start recording</string>
     <string name="stop_and_transcribe">Stop and transcribe</string>
     <string name="cancel">Cancel recording</string>
@@ -19,6 +26,7 @@
     <string name="recording_time">Recording %1$ds of 30s</string>
     <string name="processing">Uploading and transcribing…</string>
     <string name="recording_cancelled">Recording cancelled</string>
+    <string name="transcription_cancelled">Live transcription cancelled</string>
     <string name="transcription_complete">Transcription complete • %1$s</string>
     <string name="transcription_complete_no_language">Transcription complete</string>
     <string name="microphone_permission_required">Microphone permission is required to record speech.</string>
@@ -26,7 +34,17 @@
     <string name="copied">Transcript copied</string>
     <string name="nothing_to_share">There is no transcript to share yet.</string>
     <string name="share_with">Share transcript</string>
-    <string name="api_key_missing">Add SARVAM_API_KEY to local.properties, then rebuild the app.</string>
     <string name="recording_failed">Recording failed: %1$s</string>
     <string name="transcription_failed">Transcription failed: %1$s</string>
+    <string name="enter_phone_number">Enter a phone number.</string>
+    <string name="no_dialer_available">No phone dialer is available on this device.</string>
+    <string name="start_live_transcription">Start live captions</string>
+    <string name="stop_live_transcription">Stop live captions</string>
+    <string name="starting_free_transcription">Starting free device transcription…</string>
+    <string name="listening_free_on_device">Listening with free on-device speech recognition</string>
+    <string name="listening_free_device_service">Listening with the device speech-recognition service</string>
+    <string name="free_transcription_complete">Live transcription complete</string>
+    <string name="free_transcription_failed">Free transcription failed: %1$s</string>
+    <string name="no_speech_detected">No speech was detected.</string>
+    <string name="free_mode_note">No Sarvam key was found, so the app will use your device recognizer. Sarvam translation and special output modes are unavailable.</string>
 </resources>

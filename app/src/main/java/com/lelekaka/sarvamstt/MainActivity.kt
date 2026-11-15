@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -26,10 +27,50 @@ class MainActivity : AppCompatActivity() {
     private val apiClient = SarvamApiClient()
     private val recordingExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val hasSarvamKey: Boolean
+        get() = BuildConfig.SARVAM_API_KEY.isNotBlank() &&
+            !BuildConfig.SARVAM_API_KEY.contains("PASTE_YOUR")
+
+    private val deviceSpeechRecognizerDelegate = lazy {
+        DeviceSpeechRecognizer(this, object : DeviceSpeechRecognizer.Listener {
+            override fun onListeningStateChanged(listening: Boolean, onDevice: Boolean) {
+                isDeviceListening = listening
+                freeRecognizerIsOnDevice = onDevice
+                binding.progressBar.isIndeterminate = listening
+                if (!listening) binding.progressBar.progress = 0
+                updateControls()
+            }
+
+            override fun onReady() {
+                binding.statusText.setText(
+                    if (freeRecognizerIsOnDevice) {
+                        R.string.listening_free_on_device
+                    } else {
+                        R.string.listening_free_device_service
+                    },
+                )
+            }
+
+            override fun onTextChanged(text: String) {
+                binding.transcriptText.text = text
+                updateControls()
+            }
+
+            override fun onError(message: String) {
+                isDeviceListening = false
+                binding.progressBar.isIndeterminate = false
+                binding.statusText.text = getString(R.string.free_transcription_failed, message)
+                updateControls()
+            }
+        })
+    }
+    private val deviceSpeechRecognizer by deviceSpeechRecognizerDelegate
 
     private var currentRecording: File? = null
     private var activeApiCall: Call? = null
-    private var isRecording = false
+    private var isSarvamRecording = false
+    private var isDeviceListening = false
+    private var freeRecognizerIsOnDevice = false
     private var isUploading = false
     private var isActivityDestroyed = false
     private var transcribeAfterStop = false
@@ -39,7 +80,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            startRecording()
+            startTranscription()
         } else {
             binding.statusText.setText(R.string.permission_denied)
             Toast.makeText(this, R.string.microphone_permission_required, Toast.LENGTH_LONG).show()
@@ -48,7 +89,7 @@ class MainActivity : AppCompatActivity() {
 
     private val recordingTimer = object : Runnable {
         override fun run() {
-            if (!isRecording) return
+            if (!isSarvamRecording) return
             val elapsedSeconds = ((System.currentTimeMillis() - recordingStartedAt) / 1_000L)
                 .toInt()
                 .coerceAtMost(MAX_RECORDING_SECONDS)
@@ -56,7 +97,7 @@ class MainActivity : AppCompatActivity() {
             binding.progressBar.progress = elapsedSeconds
 
             if (elapsedSeconds >= MAX_RECORDING_SECONDS) {
-                stopRecording(andTranscribe = true)
+                stopSarvamRecording(andTranscribe = true)
             } else {
                 mainHandler.postDelayed(this, TIMER_INTERVAL_MS)
             }
@@ -70,6 +111,7 @@ class MainActivity : AppCompatActivity() {
 
         configureSpinners()
         configureActions()
+        configureEngineStatus()
         updateControls()
     }
 
@@ -90,14 +132,19 @@ class MainActivity : AppCompatActivity() {
         binding.recordButton.setOnClickListener {
             when {
                 isUploading -> Unit
-                isRecording -> stopRecording(andTranscribe = true)
-                hasMicrophonePermission() -> startRecording()
+                isSarvamRecording -> stopSarvamRecording(andTranscribe = true)
+                isDeviceListening -> stopDeviceTranscription()
+                hasMicrophonePermission() -> startTranscription()
                 else -> microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
             }
         }
         binding.cancelButton.setOnClickListener {
-            stopRecording(andTranscribe = false)
+            when {
+                isDeviceListening -> cancelDeviceTranscription()
+                isSarvamRecording -> stopSarvamRecording(andTranscribe = false)
+            }
         }
+        binding.callButton.setOnClickListener { openSystemDialer() }
         binding.copyButton.setOnClickListener { copyTranscript() }
         binding.shareButton.setOnClickListener { shareTranscript() }
         binding.clearButton.setOnClickListener {
@@ -111,16 +158,53 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
-    private fun startRecording() {
-        if (isRecording || isUploading) return
-        if (BuildConfig.SARVAM_API_KEY.contains("PASTE_YOUR")) {
-            Toast.makeText(this, R.string.api_key_missing, Toast.LENGTH_LONG).show()
+    private fun configureEngineStatus() {
+        binding.engineStatusText.setText(
+            if (hasSarvamKey) R.string.engine_sarvam else R.string.engine_free,
+        )
+        binding.freeModeNote.isVisible = !hasSarvamKey
+        if (!hasSarvamKey) {
+            binding.modeSpinner.setSelection(0)
         }
+    }
+
+    private fun startTranscription() {
+        if (hasSarvamKey) startSarvamRecording() else startDeviceTranscription()
+    }
+
+    private fun startDeviceTranscription() {
+        if (isDeviceListening || isSarvamRecording || isUploading) return
+        val language = binding.languageSpinner.selectedItem as LanguageOption
+        binding.transcriptText.text = ""
+        binding.statusText.setText(R.string.starting_free_transcription)
+        if (!deviceSpeechRecognizer.start(language.deviceCode)) {
+            binding.transcriptText.setText(R.string.transcript_hint)
+            updateControls()
+        }
+    }
+
+    private fun stopDeviceTranscription() {
+        if (!isDeviceListening) return
+        deviceSpeechRecognizer.stop()
+        binding.statusText.setText(
+            if (transcriptOrNull() == null) R.string.no_speech_detected else R.string.free_transcription_complete,
+        )
+        updateControls()
+    }
+
+    private fun cancelDeviceTranscription() {
+        deviceSpeechRecognizer.cancel()
+        binding.statusText.setText(R.string.transcription_cancelled)
+        updateControls()
+    }
+
+    private fun startSarvamRecording() {
+        if (isSarvamRecording || isDeviceListening || isUploading) return
 
         val recordingFile = File(cacheDir, "sarvam-recording-${System.currentTimeMillis()}.wav")
         currentRecording = recordingFile
         transcribeAfterStop = false
-        isRecording = true
+        isSarvamRecording = true
         recordingStartedAt = System.currentTimeMillis()
         binding.progressBar.progress = 0
         mainHandler.post(recordingTimer)
@@ -133,7 +217,7 @@ class MainActivity : AppCompatActivity() {
                     recordingFile.delete()
                     return@post
                 }
-                isRecording = false
+                isSarvamRecording = false
                 mainHandler.removeCallbacks(recordingTimer)
                 if (result.isFailure) {
                     recordingFile.delete()
@@ -153,8 +237,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun stopRecording(andTranscribe: Boolean) {
-        if (!isRecording) return
+    private fun stopSarvamRecording(andTranscribe: Boolean) {
+        if (!isSarvamRecording) return
         transcribeAfterStop = andTranscribe
         recorder.stop()
         binding.statusText.setText(
@@ -209,6 +293,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun openSystemDialer() {
+        val phoneNumber = binding.phoneNumberInput.text?.toString()?.trim().orEmpty()
+        if (phoneNumber.isEmpty()) {
+            binding.phoneNumberLayout.error = getString(R.string.enter_phone_number)
+            return
+        }
+        binding.phoneNumberLayout.error = null
+        val dialIntent = Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", phoneNumber, null))
+        runCatching { startActivity(dialIntent) }
+            .onFailure {
+                Toast.makeText(this, R.string.no_dialer_available, Toast.LENGTH_LONG).show()
+            }
+    }
+
     private fun transcriptOrNull(): String? {
         val text = binding.transcriptText.text.toString().trim()
         return text.takeIf { it.isNotEmpty() && it != getString(R.string.transcript_hint) }
@@ -239,26 +337,35 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateControls(stopping: Boolean = false) {
+        val isCapturing = isSarvamRecording || isDeviceListening
         binding.recordButton.isEnabled = !isUploading && !stopping
         binding.recordButton.setText(
-            if (isRecording) R.string.stop_and_transcribe else R.string.record,
+            when {
+                isSarvamRecording -> R.string.stop_and_transcribe
+                isDeviceListening -> R.string.stop_live_transcription
+                hasSarvamKey -> R.string.record
+                else -> R.string.start_live_transcription
+            },
         )
-        binding.cancelButton.isVisible = isRecording
+        binding.cancelButton.isVisible = isCapturing
         binding.cancelButton.isEnabled = !stopping
-        binding.languageSpinner.isEnabled = !isRecording && !isUploading
-        binding.modeSpinner.isEnabled = !isRecording && !isUploading
-        binding.progressBar.isVisible = isRecording || isUploading
+        binding.languageSpinner.isEnabled = !isCapturing && !isUploading
+        binding.modeSpinner.isEnabled = hasSarvamKey && !isCapturing && !isUploading
+        binding.progressBar.isVisible = isCapturing || isUploading
+        binding.callButton.isEnabled = !isCapturing && !isUploading
+        binding.phoneNumberInput.isEnabled = !isCapturing && !isUploading
 
         val hasTranscript = transcriptOrNull() != null
         binding.copyButton.isEnabled = hasTranscript
         binding.shareButton.isEnabled = hasTranscript
-        binding.clearButton.isEnabled = hasTranscript && !isRecording && !isUploading
+        binding.clearButton.isEnabled = hasTranscript && !isCapturing && !isUploading
     }
 
     override fun onDestroy() {
         isActivityDestroyed = true
         mainHandler.removeCallbacks(recordingTimer)
         recorder.stop()
+        if (deviceSpeechRecognizerDelegate.isInitialized()) deviceSpeechRecognizer.destroy()
         activeApiCall?.cancel()
         recordingExecutor.shutdownNow()
         currentRecording?.delete()
