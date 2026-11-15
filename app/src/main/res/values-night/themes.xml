@@ -1,0 +1,15 @@
+<resources>
+    <style name="Theme.SarvamSTT" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#A9C7FF</item>
+        <item name="colorOnPrimary">#003064</item>
+        <item name="colorSecondary">#58DBC0</item>
+        <item name="colorSurface">#111318</item>
+        <item name="colorOnSurface">#E2E2E9</item>
+        <item name="colorOutline">#8E9099</item>
+        <item name="colorError">#FFB4AB</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:navigationBarColor">#111318</item>
+        <item name="android:statusBarColor">#111318</item>
+    </style>
+</resources>

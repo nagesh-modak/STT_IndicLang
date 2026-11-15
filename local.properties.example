@@ -1,0 +1,3 @@
+# Android Studio writes sdk.dir automatically for your computer.
+# Add your Sarvam API subscription key on a separate line:
+SARVAM_API_KEY=PASTE_YOUR_SARVAM_API_KEY_HERE

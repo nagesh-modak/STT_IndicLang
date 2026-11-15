@@ -1,0 +1,32 @@
+<resources>
+    <string name="app_name">Sarvam Speech to Text</string>
+    <string name="title">Speech to text</string>
+    <string name="subtitle">Record up to 30 seconds and transcribe with Sarvam AI</string>
+    <string name="language_label">Spoken language</string>
+    <string name="mode_label">Output mode</string>
+    <string name="ready">Ready to record</string>
+    <string name="record">Start recording</string>
+    <string name="stop_and_transcribe">Stop and transcribe</string>
+    <string name="cancel">Cancel recording</string>
+    <string name="transcript_label">Transcript</string>
+    <string name="transcript_hint">Your transcription will appear here.</string>
+    <string name="copy">Copy</string>
+    <string name="share">Share</string>
+    <string name="clear">Clear</string>
+    <string name="copy_transcript">Copy transcript</string>
+    <string name="share_transcript">Share transcript</string>
+    <string name="clear_transcript">Clear transcript</string>
+    <string name="recording_time">Recording %1$ds of 30s</string>
+    <string name="processing">Uploading and transcribing…</string>
+    <string name="recording_cancelled">Recording cancelled</string>
+    <string name="transcription_complete">Transcription complete • %1$s</string>
+    <string name="transcription_complete_no_language">Transcription complete</string>
+    <string name="microphone_permission_required">Microphone permission is required to record speech.</string>
+    <string name="permission_denied">Microphone access was denied. Enable it in Android Settings to record.</string>
+    <string name="copied">Transcript copied</string>
+    <string name="nothing_to_share">There is no transcript to share yet.</string>
+    <string name="share_with">Share transcript</string>
+    <string name="api_key_missing">Add SARVAM_API_KEY to local.properties, then rebuild the app.</string>
+    <string name="recording_failed">Recording failed: %1$s</string>
+    <string name="transcription_failed">Transcription failed: %1$s</string>
+</resources>
