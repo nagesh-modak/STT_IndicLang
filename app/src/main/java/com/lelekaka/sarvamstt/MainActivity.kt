@@ -6,10 +6,10 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.widget.ArrayAdapter
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
 import com.lelekaka.sarvamstt.databinding.ActivityMainBinding
 import okhttp3.Call
+import okhttp3.WebSocket
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -25,6 +26,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private val recorder = WavRecorder()
     private val apiClient = SarvamApiClient()
+    private val voipApiClient = VoipApiClient()
     private val recordingExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hasSarvamKey: Boolean
@@ -36,51 +38,138 @@ class MainActivity : AppCompatActivity() {
             override fun onListeningStateChanged(listening: Boolean, onDevice: Boolean) {
                 isDeviceListening = listening
                 freeRecognizerIsOnDevice = onDevice
-                binding.progressBar.isIndeterminate = listening
-                if (!listening) binding.progressBar.progress = 0
+                binding.progressBar.isIndeterminate = listening || isVoipConnecting
+                if (!listening && !isVoipBusy()) binding.progressBar.progress = 0
                 updateControls()
             }
 
             override fun onReady() {
                 binding.statusText.setText(
-                    if (freeRecognizerIsOnDevice) {
-                        R.string.listening_free_on_device
-                    } else {
-                        R.string.listening_free_device_service
+                    when (deviceCaptureMode) {
+                        DeviceCaptureMode.SPEAKERPHONE ->
+                            R.string.listening_speakerphone_on_device
+                        DeviceCaptureMode.VOIP_FALLBACK ->
+                            R.string.listening_call_fallback_on_device
+                        DeviceCaptureMode.LOCAL -> if (freeRecognizerIsOnDevice) {
+                            R.string.listening_free_on_device
+                        } else {
+                            R.string.listening_free_device_service
+                        }
+                        DeviceCaptureMode.NONE -> R.string.ready
                     },
                 )
             }
 
             override fun onTextChanged(text: String) {
-                binding.transcriptText.text = text
+                when (deviceCaptureMode) {
+                    DeviceCaptureMode.LOCAL -> binding.transcriptText.text = text
+                    DeviceCaptureMode.SPEAKERPHONE,
+                    DeviceCaptureMode.VOIP_FALLBACK,
+                    -> renderDeviceCallerCaption(text)
+                    DeviceCaptureMode.NONE -> Unit
+                }
                 updateControls()
             }
 
             override fun onError(message: String) {
+                val failedMode = deviceCaptureMode
+                deviceCaptureMode = DeviceCaptureMode.NONE
                 isDeviceListening = false
-                binding.progressBar.isIndeterminate = false
-                binding.statusText.text = getString(R.string.free_transcription_failed, message)
+                binding.progressBar.isIndeterminate = isVoipConnecting
+                binding.statusText.text = getString(
+                    if (failedMode == DeviceCaptureMode.LOCAL) {
+                        R.string.free_transcription_failed
+                    } else {
+                        R.string.device_call_fallback_failed
+                    },
+                    message,
+                )
                 updateControls()
             }
         })
     }
     private val deviceSpeechRecognizer by deviceSpeechRecognizerDelegate
 
+    private val twilioCallManager by lazy {
+        TwilioCallManager(this, object : TwilioCallManager.Listener {
+            override fun onRinging() = onMain {
+                binding.statusText.setText(R.string.call_ringing)
+            }
+
+            override fun onConnected() = onMain {
+                isVoipConnecting = false
+                isVoipActive = true
+                binding.progressBar.isIndeterminate = false
+                binding.statusText.setText(R.string.call_connected)
+                if (pendingVoipDeviceFallback) {
+                    startVoipDeviceFallback()
+                } else {
+                    updateControls()
+                }
+            }
+
+            override fun onReconnecting() = onMain {
+                binding.statusText.setText(R.string.call_reconnecting)
+            }
+
+            override fun onReconnected() = onMain {
+                binding.statusText.setText(R.string.call_connected)
+            }
+
+            override fun onDisconnected(message: String?) = onMain {
+                val endedByUser = callEndedByUser
+                clearVoipResources(disconnectCall = false)
+                binding.statusText.text = if (endedByUser || message.isNullOrBlank()) {
+                    getString(R.string.call_ended)
+                } else {
+                    getString(R.string.call_failed, message)
+                }
+                callEndedByUser = false
+                updateControls()
+            }
+
+            override fun onFailure(message: String) = onMain {
+                clearVoipResources(disconnectCall = false)
+                binding.statusText.text = getString(R.string.call_failed, message)
+                updateControls()
+            }
+        })
+    }
+
     private var currentRecording: File? = null
     private var activeApiCall: Call? = null
+    private var activeVoipRequest: Call? = null
+    private var captionSocket: WebSocket? = null
     private var isSarvamRecording = false
     private var isDeviceListening = false
     private var freeRecognizerIsOnDevice = false
+    private var deviceCaptureMode = DeviceCaptureMode.NONE
+    private var deviceCaptionPrefix = ""
+    private var pendingVoipDeviceFallback = false
+    private var pendingVoipFallbackReason = ""
     private var isUploading = false
+    private var isVoipConnecting = false
+    private var isVoipActive = false
+    private var callEndedByUser = false
     private var isActivityDestroyed = false
     private var transcribeAfterStop = false
     private var recordingStartedAt = 0L
+    private var pendingMicrophoneAction = PendingMicrophoneAction.NONE
+    private val finalizedCaptionLines = mutableListOf<String>()
+    private val partialCaptions = linkedMapOf<String, String>()
 
     private val microphonePermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        val action = pendingMicrophoneAction
+        pendingMicrophoneAction = PendingMicrophoneAction.NONE
         if (granted) {
-            startTranscription()
+            when (action) {
+                PendingMicrophoneAction.CALL -> startCaptionedCall()
+                PendingMicrophoneAction.TRANSCRIPTION -> startTranscription()
+                PendingMicrophoneAction.SPEAKERPHONE -> startSpeakerphoneTranscription()
+                PendingMicrophoneAction.NONE -> Unit
+            }
         } else {
             binding.statusText.setText(R.string.permission_denied)
             Toast.makeText(this, R.string.microphone_permission_required, Toast.LENGTH_LONG).show()
@@ -131,11 +220,11 @@ class MainActivity : AppCompatActivity() {
     private fun configureActions() {
         binding.recordButton.setOnClickListener {
             when {
-                isUploading -> Unit
+                isUploading || isVoipConnecting || isVoipActive -> Unit
                 isSarvamRecording -> stopSarvamRecording(andTranscribe = true)
                 isDeviceListening -> stopDeviceTranscription()
                 hasMicrophonePermission() -> startTranscription()
-                else -> microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+                else -> requestMicrophone(PendingMicrophoneAction.TRANSCRIPTION)
             }
         }
         binding.cancelButton.setOnClickListener {
@@ -144,14 +233,39 @@ class MainActivity : AppCompatActivity() {
                 isSarvamRecording -> stopSarvamRecording(andTranscribe = false)
             }
         }
-        binding.callButton.setOnClickListener { openSystemDialer() }
+        binding.callButton.setOnClickListener {
+            when {
+                isVoipConnecting || isVoipActive -> endCaptionedCall()
+                hasMicrophonePermission() -> startCaptionedCall()
+                else -> requestMicrophone(PendingMicrophoneAction.CALL)
+            }
+        }
+        binding.speakerphoneButton.setOnClickListener {
+            when (deviceCaptureMode) {
+                DeviceCaptureMode.SPEAKERPHONE,
+                DeviceCaptureMode.VOIP_FALLBACK,
+                -> stopDeviceTranscription()
+                else -> when {
+                    isUploading || isSarvamRecording || isDeviceListening || isVoipBusy() -> Unit
+                    hasMicrophonePermission() -> startSpeakerphoneTranscription()
+                    else -> requestMicrophone(PendingMicrophoneAction.SPEAKERPHONE)
+                }
+            }
+        }
         binding.copyButton.setOnClickListener { copyTranscript() }
         binding.shareButton.setOnClickListener { shareTranscript() }
         binding.clearButton.setOnClickListener {
+            finalizedCaptionLines.clear()
+            partialCaptions.clear()
             binding.transcriptText.setText(R.string.transcript_hint)
             binding.statusText.setText(R.string.ready)
             updateControls()
         }
+    }
+
+    private fun requestMicrophone(action: PendingMicrophoneAction) {
+        pendingMicrophoneAction = action
+        microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
     }
 
     private fun hasMicrophonePermission(): Boolean =
@@ -160,10 +274,22 @@ class MainActivity : AppCompatActivity() {
 
     private fun configureEngineStatus() {
         binding.engineStatusText.setText(
-            if (hasSarvamKey) R.string.engine_sarvam else R.string.engine_free,
+            when {
+                voipApiClient.isConfigured && hasSarvamKey -> R.string.engine_sarvam_and_voip
+                voipApiClient.isConfigured -> R.string.engine_voip_sarvam
+                hasSarvamKey -> R.string.engine_sarvam
+                else -> R.string.engine_free
+            },
         )
         binding.freeModeNote.isVisible = !hasSarvamKey
         if (!hasSarvamKey) {
+            binding.freeModeNote.setText(
+                if (voipApiClient.isConfigured) {
+                    R.string.free_mode_with_voip_note
+                } else {
+                    R.string.free_mode_note
+                },
+            )
             binding.modeSpinner.setSelection(0)
         }
     }
@@ -173,33 +299,82 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startDeviceTranscription() {
-        if (isDeviceListening || isSarvamRecording || isUploading) return
+        if (isDeviceListening || isSarvamRecording || isUploading || isVoipBusy()) return
         val language = binding.languageSpinner.selectedItem as LanguageOption
+        deviceCaptureMode = DeviceCaptureMode.LOCAL
+        deviceCaptionPrefix = ""
         binding.transcriptText.text = ""
         binding.statusText.setText(R.string.starting_free_transcription)
         if (!deviceSpeechRecognizer.start(language.deviceCode)) {
+            deviceCaptureMode = DeviceCaptureMode.NONE
             binding.transcriptText.setText(R.string.transcript_hint)
             updateControls()
         }
     }
 
+    private fun startSpeakerphoneTranscription() {
+        if (isDeviceListening || isSarvamRecording || isUploading || isVoipBusy()) return
+        val language = binding.languageSpinner.selectedItem as LanguageOption
+        deviceCaptureMode = DeviceCaptureMode.SPEAKERPHONE
+        deviceCaptionPrefix = ""
+        binding.transcriptText.text = ""
+        binding.statusText.setText(R.string.starting_speakerphone_captions)
+        if (!deviceSpeechRecognizer.start(language.deviceCode, requireOnDevice = true)) {
+            deviceCaptureMode = DeviceCaptureMode.NONE
+            updateControls()
+        }
+    }
+
+    private fun startVoipDeviceFallback(reason: String = pendingVoipFallbackReason) {
+        if (!isVoipActive || isDeviceListening) return
+        pendingVoipDeviceFallback = false
+        pendingVoipFallbackReason = ""
+        val language = binding.languageSpinner.selectedItem as LanguageOption
+        deviceCaptureMode = DeviceCaptureMode.VOIP_FALLBACK
+        deviceCaptionPrefix = transcriptOrNull().orEmpty()
+        binding.statusText.text = getString(R.string.starting_call_device_fallback, reason)
+        Toast.makeText(this, R.string.call_fallback_speakerphone_instruction, Toast.LENGTH_LONG).show()
+        if (!deviceSpeechRecognizer.start(language.deviceCode, requireOnDevice = true)) {
+            deviceCaptureMode = DeviceCaptureMode.NONE
+            updateControls()
+        }
+    }
+
+    private fun renderDeviceCallerCaption(text: String) {
+        val deviceLine = getString(R.string.caller_device_caption, text)
+        binding.transcriptText.text = listOf(deviceCaptionPrefix, deviceLine)
+            .filter(String::isNotBlank)
+            .joinToString("\n")
+    }
+
     private fun stopDeviceTranscription() {
         if (!isDeviceListening) return
+        val stoppedMode = deviceCaptureMode
         deviceSpeechRecognizer.stop()
+        deviceCaptureMode = DeviceCaptureMode.NONE
         binding.statusText.setText(
-            if (transcriptOrNull() == null) R.string.no_speech_detected else R.string.free_transcription_complete,
+            when (stoppedMode) {
+                DeviceCaptureMode.SPEAKERPHONE -> R.string.speakerphone_captions_stopped
+                DeviceCaptureMode.VOIP_FALLBACK -> R.string.call_device_fallback_stopped
+                else -> if (transcriptOrNull() == null) {
+                    R.string.no_speech_detected
+                } else {
+                    R.string.free_transcription_complete
+                }
+            },
         )
         updateControls()
     }
 
     private fun cancelDeviceTranscription() {
         deviceSpeechRecognizer.cancel()
+        deviceCaptureMode = DeviceCaptureMode.NONE
         binding.statusText.setText(R.string.transcription_cancelled)
         updateControls()
     }
 
     private fun startSarvamRecording() {
-        if (isSarvamRecording || isDeviceListening || isUploading) return
+        if (isSarvamRecording || isDeviceListening || isUploading || isVoipBusy()) return
 
         val recordingFile = File(cacheDir, "sarvam-recording-${System.currentTimeMillis()}.wav")
         currentRecording = recordingFile
@@ -293,18 +468,188 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun openSystemDialer() {
-        val phoneNumber = binding.phoneNumberInput.text?.toString()?.trim().orEmpty()
-        if (phoneNumber.isEmpty()) {
-            binding.phoneNumberLayout.error = getString(R.string.enter_phone_number)
+    private fun startCaptionedCall() {
+        if (isVoipBusy() || isSarvamRecording || isDeviceListening || isUploading) return
+
+        val phoneNumber = normalizedPhoneNumber()
+        if (phoneNumber == null) {
+            binding.phoneNumberLayout.error = getString(R.string.invalid_phone_number)
             return
         }
         binding.phoneNumberLayout.error = null
-        val dialIntent = Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", phoneNumber, null))
-        runCatching { startActivity(dialIntent) }
-            .onFailure {
-                Toast.makeText(this, R.string.no_dialer_available, Toast.LENGTH_LONG).show()
+
+        if (!voipApiClient.isConfigured) {
+            binding.statusText.setText(R.string.captioned_call_not_configured)
+            Toast.makeText(this, R.string.captioned_call_not_configured, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val language = binding.languageSpinner.selectedItem as LanguageOption
+        val mode = binding.modeSpinner.selectedItem as OutputMode
+        isVoipConnecting = true
+        callEndedByUser = false
+        finalizedCaptionLines.clear()
+        partialCaptions.clear()
+        binding.transcriptText.text = ""
+        binding.statusText.setText(R.string.preparing_captioned_call)
+        binding.progressBar.isIndeterminate = true
+        updateControls()
+
+        activeVoipRequest = voipApiClient.createSession(
+            identity = twilioIdentity(),
+            languageCode = language.streamingCode,
+            mode = mode.apiValue,
+        ) { result ->
+            onMain {
+                if (!isVoipConnecting || isActivityDestroyed) return@onMain
+                activeVoipRequest = null
+                when (result) {
+                    is VoipApiClient.SessionResult.Success -> connectVoipSession(
+                        session = result.session,
+                        phoneNumber = phoneNumber,
+                    )
+                    is VoipApiClient.SessionResult.Failure -> {
+                        clearVoipResources(disconnectCall = false)
+                        binding.statusText.text = getString(R.string.call_failed, result.message)
+                        updateControls()
+                    }
+                }
             }
+        }
+    }
+
+    private fun connectVoipSession(
+        session: VoipApiClient.Session,
+        phoneNumber: String,
+    ) {
+        binding.statusText.setText(R.string.connecting_caption_stream)
+        captionSocket = voipApiClient.openCaptionSocket(
+            session,
+            object : VoipApiClient.CaptionListener {
+                override fun onOpen() = onMain {
+                    if (isVoipConnecting) {
+                        binding.statusText.text = getString(R.string.calling_number, phoneNumber)
+                    }
+                }
+
+                override fun onCaption(caption: VoipApiClient.Caption) = onMain {
+                    applyCaption(caption)
+                }
+
+                override fun onFailure(message: String) = onMain {
+                    if (isVoipBusy() && deviceCaptureMode != DeviceCaptureMode.VOIP_FALLBACK) {
+                        pendingVoipDeviceFallback = true
+                        pendingVoipFallbackReason = message
+                        if (isVoipActive) {
+                            startVoipDeviceFallback(message)
+                        } else {
+                            binding.statusText.text =
+                                getString(R.string.caption_stream_failed_fallback_pending, message)
+                        }
+                    }
+                }
+
+                override fun onClosed() = Unit
+            },
+        )
+
+        runCatching {
+            twilioCallManager.connect(
+                accessToken = session.accessToken,
+                params = mapOf(
+                    "To" to phoneNumber,
+                    "LanguageCode" to
+                        (binding.languageSpinner.selectedItem as LanguageOption).streamingCode,
+                    "Mode" to (binding.modeSpinner.selectedItem as OutputMode).apiValue,
+                    "CaptionSessionId" to session.sessionId,
+                ),
+            )
+        }.onFailure { error ->
+            clearVoipResources(disconnectCall = false)
+            binding.statusText.text = getString(
+                R.string.call_failed,
+                error.message ?: getString(R.string.unknown_call_error),
+            )
+            updateControls()
+        }
+    }
+
+    private fun endCaptionedCall() {
+        if (!isVoipBusy()) return
+        callEndedByUser = true
+        clearVoipResources(disconnectCall = true)
+        binding.statusText.setText(R.string.call_ended)
+        updateControls()
+    }
+
+    private fun clearVoipResources(disconnectCall: Boolean) {
+        activeVoipRequest?.cancel()
+        activeVoipRequest = null
+        captionSocket?.close(1000, "Call ended")
+        captionSocket = null
+        pendingVoipDeviceFallback = false
+        pendingVoipFallbackReason = ""
+        if (deviceCaptureMode == DeviceCaptureMode.VOIP_FALLBACK) {
+            deviceCaptureMode = DeviceCaptureMode.NONE
+            if (isDeviceListening) deviceSpeechRecognizer.cancel()
+        }
+        if (disconnectCall && twilioCallManager.isActive) {
+            twilioCallManager.disconnect()
+        }
+        isVoipConnecting = false
+        isVoipActive = false
+        binding.progressBar.isIndeterminate = false
+        binding.progressBar.progress = 0
+    }
+
+    private fun applyCaption(caption: VoipApiClient.Caption) {
+        val speaker = when (caption.speaker.lowercase()) {
+            "you", "inbound" -> getString(R.string.you_speaker)
+            else -> getString(R.string.caller_speaker)
+        }
+        val line = "$speaker: ${caption.text}"
+        if (caption.isFinal) {
+            partialCaptions.remove(speaker)
+            finalizedCaptionLines += line
+            if (finalizedCaptionLines.size > MAX_CAPTION_LINES) {
+                finalizedCaptionLines.removeAt(0)
+            }
+        } else {
+            partialCaptions[speaker] = line
+        }
+        val visibleLines = finalizedCaptionLines + partialCaptions.values
+        binding.transcriptText.text = visibleLines.joinToString("\n")
+        updateControls()
+    }
+
+    private fun normalizedPhoneNumber(): String? {
+        val normalized = binding.phoneNumberInput.text
+            ?.toString()
+            ?.replace(Regex("[\\s()-]"), "")
+            ?.trim()
+            .orEmpty()
+        return normalized.takeIf { E164_PHONE.matches(it) }
+    }
+
+    private fun twilioIdentity(): String {
+        val deviceId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
+            .orEmpty()
+            .filter(Char::isLetterOrDigit)
+            .take(32)
+            .ifEmpty { "device" }
+        return "android_$deviceId"
+    }
+
+    private fun isVoipBusy(): Boolean = isVoipConnecting || isVoipActive
+
+    private fun onMain(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (!isActivityDestroyed) action()
+        } else {
+            mainHandler.post {
+                if (!isActivityDestroyed) action()
+            }
+        }
     }
 
     private fun transcriptOrNull(): String? {
@@ -338,7 +683,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateControls(stopping: Boolean = false) {
         val isCapturing = isSarvamRecording || isDeviceListening
-        binding.recordButton.isEnabled = !isUploading && !stopping
+        val voipBusy = isVoipBusy()
+        binding.recordButton.isEnabled = !isUploading && !stopping && !voipBusy
         binding.recordButton.setText(
             when {
                 isSarvamRecording -> R.string.stop_and_transcribe
@@ -349,16 +695,39 @@ class MainActivity : AppCompatActivity() {
         )
         binding.cancelButton.isVisible = isCapturing
         binding.cancelButton.isEnabled = !stopping
-        binding.languageSpinner.isEnabled = !isCapturing && !isUploading
-        binding.modeSpinner.isEnabled = hasSarvamKey && !isCapturing && !isUploading
-        binding.progressBar.isVisible = isCapturing || isUploading
-        binding.callButton.isEnabled = !isCapturing && !isUploading
-        binding.phoneNumberInput.isEnabled = !isCapturing && !isUploading
+        binding.languageSpinner.isEnabled = !isCapturing && !isUploading && !voipBusy
+        binding.modeSpinner.isEnabled =
+            (hasSarvamKey || voipApiClient.isConfigured) &&
+                !isCapturing &&
+                !isUploading &&
+                !voipBusy
+        binding.progressBar.isVisible = isCapturing || isUploading || voipBusy
+        binding.callButton.isEnabled = !isUploading && (voipBusy || !isCapturing)
+        binding.callButton.setText(
+            when {
+                isVoipActive -> R.string.end_captioned_call
+                isVoipConnecting -> R.string.cancel_captioned_call
+                else -> R.string.start_captioned_call
+            },
+        )
+        binding.speakerphoneButton.isEnabled =
+            !isUploading &&
+                !isSarvamRecording &&
+                (!voipBusy || deviceCaptureMode == DeviceCaptureMode.VOIP_FALLBACK) &&
+                deviceCaptureMode != DeviceCaptureMode.LOCAL
+        binding.speakerphoneButton.setText(
+            when (deviceCaptureMode) {
+                DeviceCaptureMode.SPEAKERPHONE -> R.string.stop_speakerphone_captions
+                DeviceCaptureMode.VOIP_FALLBACK -> R.string.stop_call_device_fallback
+                else -> R.string.start_speakerphone_captions
+            },
+        )
+        binding.phoneNumberInput.isEnabled = !isCapturing && !isUploading && !voipBusy
 
         val hasTranscript = transcriptOrNull() != null
         binding.copyButton.isEnabled = hasTranscript
         binding.shareButton.isEnabled = hasTranscript
-        binding.clearButton.isEnabled = hasTranscript && !isCapturing && !isUploading
+        binding.clearButton.isEnabled = hasTranscript && !isCapturing && !isUploading && !voipBusy
     }
 
     override fun onDestroy() {
@@ -367,13 +736,32 @@ class MainActivity : AppCompatActivity() {
         recorder.stop()
         if (deviceSpeechRecognizerDelegate.isInitialized()) deviceSpeechRecognizer.destroy()
         activeApiCall?.cancel()
+        activeVoipRequest?.cancel()
+        captionSocket?.close(1000, "Activity destroyed")
+        if (twilioCallManager.isActive) twilioCallManager.disconnect()
         recordingExecutor.shutdownNow()
         currentRecording?.delete()
         super.onDestroy()
     }
 
+    private enum class PendingMicrophoneAction {
+        NONE,
+        CALL,
+        TRANSCRIPTION,
+        SPEAKERPHONE,
+    }
+
+    private enum class DeviceCaptureMode {
+        NONE,
+        LOCAL,
+        SPEAKERPHONE,
+        VOIP_FALLBACK,
+    }
+
     companion object {
+        private val E164_PHONE = Regex("^\\+[1-9]\\d{7,14}$")
         private const val MAX_RECORDING_SECONDS = 30
+        private const val MAX_CAPTION_LINES = 100
         private const val TIMER_INTERVAL_MS = 250L
     }
 }

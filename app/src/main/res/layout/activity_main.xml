@@ -89,6 +89,26 @@
                     app:iconGravity="textStart"
                     app:iconPadding="10dp" />
 
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/speakerphoneButton"
+                    style="?attr/materialButtonOutlinedStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="52dp"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/start_speakerphone_captions"
+                    android:textAllCaps="false"
+                    app:cornerRadius="16dp"
+                    app:icon="@drawable/ic_mic"
+                    app:iconGravity="textStart"
+                    app:iconPadding="10dp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="@string/speakerphone_caption_note"
+                    android:textAppearance="?attr/textAppearanceBodySmall" />
+
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"

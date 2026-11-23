@@ -1,148 +1,232 @@
 # Indic Call & Captions for Android
 
-A native Kotlin Android demo inspired by Rylo's calling and captioning workflow. It provides:
+A Kotlin Android prototype that can:
 
-- A phone-number field that opens the Android system dialer with the number filled in.
-- Live, partial speech-to-text captions using the device speech recognizer when no Sarvam API key is configured.
-- Higher-quality Sarvam AI transcription when a Sarvam key is configured.
-- Sarvam automatic language detection and 22 documented Indian language codes, plus English.
-- Sarvam transcription, English translation, transliteration, code-mixed, and verbatim modes.
-- Copy, share, and clear transcript actions.
+- Place an outbound phone call through Twilio Programmable Voice.
+- Show live captions for the remote caller through Sarvam's realtime API.
+- Fall back to strict on-device recognition if the Sarvam caption WebSocket fails during a connected Twilio call.
+- Caption a normal carrier call acoustically when the user enables speakerphone and returns to the app.
+- Run free device speech recognition for in-person speech when no local Sarvam key is configured.
+- Record a 30-second clip and transcribe it with Sarvam when a local Sarvam key is configured.
+- Copy, share, and clear transcripts.
 
-The project uses Android Views, Material 3, Kotlin, and API 24 or newer. The same source project opens in Android Studio on macOS and Windows.
+The project uses Android Views, Material 3, Kotlin, Twilio Voice Android 6.10.6, and API 24 or newer.
 
-## How transcription mode is selected
+## How captioned calls work
 
-No setting is required inside the app:
+The call button no longer opens the Android system dialer. The flow is:
 
-- **No Sarvam key:** the app starts live device speech recognition. On Android 12 or newer it first tries an available on-device recognizer and automatically falls back to the installed speech service if the offline language model is missing. Otherwise it uses the installed service directly. The service may use the internet when an offline language model is unavailable, and supported languages still depend on the phone's recognition provider.
-- **Sarvam key present:** the app records a WAV clip of up to 30 seconds and submits it to Sarvam's `saaras:v4` endpoint. Sarvam output modes become available.
+1. The Android app requests a short-lived Twilio access token from the included Node backend.
+2. Twilio Voice connects the Android app to the backend's TwiML application.
+3. Twilio dials the ordinary phone number entered by the user.
+4. Twilio Media Streams sends only the remote participant's audio to the backend as μ-law/8 kHz audio.
+5. The backend opens one Sarvam realtime stream for that remote audio.
+6. Caption events return to the Android app over an authenticated WebSocket.
+7. If that caption WebSocket fails after the call connects, the app attempts strict on-device speech recognition and asks the user to enable speakerphone.
 
-The free route requires no Sarvam or OpenAI key and creates no Sarvam usage. A device's recognition provider may use the internet if it cannot honor the offline preference.
+Android still cannot directly capture the internal remote-audio stream of a carrier call made by the system Phone app. The separate speakerphone path is acoustic: the phone's microphone listens to sound played by the loudspeaker. Android or the device manufacturer may deny microphone capture while a cellular call owns the audio input, so this path is best-effort and device-dependent.
 
-## Calling behavior and the Rylo limitation
+## Important Sarvam-key distinction
 
-Enter a number and tap **Open phone dialer**. The app safely hands the number to the Android phone app, where the user confirms the call. It does not request direct-call or contact permissions.
+There are two separate Sarvam configurations:
 
-This demo cannot caption the remote side of a normal cellular call on the same phone. Android reserves cellular call-audio capture for privileged/system applications; becoming the default dialer alone does not grant access to the other caller's audio. A production Rylo-equivalent experience therefore needs a VoIP/SIP or captioned-telephone backend that carries the call audio, streaming transcription, account/number provisioning, emergency-call handling, privacy controls, and the applicable telecom compliance work.
+- `SARVAM_API_KEY` in Android `local.properties` powers the existing short recording/transcription feature. It does not provide access to remote telephone audio.
+- `SARVAM_API_KEY` in the backend `.env` powers realtime captions for the remote side of a Twilio call.
 
-Live captions in this demo are intended for in-person conversations, speakerphone audio that reaches the microphone, and normal speech-to-text use.
+For captioned calls, the backend Sarvam key is required. A local Android Sarvam key by itself is not enough.
 
 ## Requirements
 
 - Android Studio with its bundled JDK 17
-- Android SDK Platform 35 and Build Tools 35
+- Android SDK Platform 35
 - Android phone or emulator running Android 7.0 (API 24) or newer
-- Microphone access
-- Sarvam API key only if Sarvam transcription is desired
+- Node.js 20 or newer for the backend
+- A Twilio account, Voice-capable Twilio number, API key, and TwiML App
+- A Sarvam API key with realtime Speech to Text access
+- An HTTPS backend host that supports WebSockets
+- Microphone permission on Android
 
-Do not copy `local.properties` between Mac and Windows. Android Studio creates the correct machine-specific `sdk.dir` on each computer.
+Twilio trial restrictions apply. In particular, trial calls generally require the destination number to be verified in Twilio. Trial branding and geographic calling restrictions may also apply.
 
-## Run on macOS
+## 1. Configure and deploy the backend
 
-1. Install and open Android Studio.
-2. Select **Open** and choose this project folder.
-3. Wait for Gradle Sync and accept any prompt to install Android SDK Platform 35 or Build Tools 35.
-4. If Android Studio asks for a Gradle JDK, open **Android Studio > Settings > Build, Execution, Deployment > Build Tools > Gradle** and select the bundled JDK 17.
-5. Connect an Android phone with USB debugging enabled, or create an emulator in **Tools > Device Manager**.
-6. Select the device and click **Run**.
-7. Allow microphone access when prompted.
+Install dependencies:
 
-To build from Terminal after the SDK is configured:
+```bash
+cd backend
+npm install
+cp .env.example .env
+```
+
+Fill in `backend/.env`:
+
+```properties
+PORT=8080
+PUBLIC_BASE_URL=https://your-public-backend.example.com
+BACKEND_DEMO_KEY=replace-with-a-long-random-secret
+
+TWILIO_ACCOUNT_SID=AC...
+TWILIO_API_KEY_SID=SK...
+TWILIO_API_KEY_SECRET=...
+TWILIO_AUTH_TOKEN=...
+TWILIO_TWIML_APP_SID=AP...
+TWILIO_CALLER_ID=+14155550123
+
+SARVAM_API_KEY=...
+VALIDATE_TWILIO_SIGNATURES=true
+```
+
+Use a long random `BACKEND_DEMO_KEY`. The same value is added to Android later.
+
+Deploy the `backend` directory to any Node 20+ host that provides HTTPS and WebSocket support. Run:
+
+```bash
+npm start
+```
+
+Use one backend instance for this prototype because active caption sessions are stored in memory. The health endpoint is:
+
+```text
+https://your-public-backend.example.com/health
+```
+
+Do not commit `.env`; it is ignored by Git.
+
+## 2. Configure Twilio
+
+1. Create or open a Twilio account.
+2. For a trial account, verify the phone number that you intend to call.
+3. Obtain a Voice-capable Twilio number. Put it in `TWILIO_CALLER_ID` using E.164 format.
+4. Create a Standard API key. Put its SID and secret in `TWILIO_API_KEY_SID` and `TWILIO_API_KEY_SECRET`.
+5. Create a TwiML App.
+6. Set the TwiML App's Voice Request URL to:
+
+```text
+https://your-public-backend.example.com/twiml/voice
+```
+
+7. Select HTTP `POST`.
+8. Put the TwiML App SID in `TWILIO_TWIML_APP_SID`.
+9. Copy the Account SID and Auth Token into the remaining Twilio environment values.
+10. Restart or redeploy the backend after changing environment values.
+
+The backend validates Twilio webhook signatures by default. Keep `VALIDATE_TWILIO_SIGNATURES=true` on a public deployment.
+
+## 3. Configure Android
+
+In the project root's `local.properties`, add:
+
+```properties
+VOIP_BACKEND_URL=https://your-public-backend.example.com
+VOIP_DEMO_KEY=the-same-long-random-secret
+```
+
+Do not add a trailing slash to `VOIP_BACKEND_URL`. Rebuild the app after changing these values.
+
+The demo key protects the prototype endpoint from casual misuse, but a value compiled into an APK can be extracted. A production app should authenticate real users and authorize calls server-side instead.
+
+The optional local recording feature can still be enabled separately:
+
+```properties
+SARVAM_API_KEY=your-sarvam-key-for-local-recording
+```
+
+A production app should not embed a permanent Sarvam key in the APK.
+
+## 4. Build and run Android
+
+From Android Studio, select the phone or emulator and click **Run**.
+
+From Terminal:
 
 ```bash
 ./gradlew assembleDebug
 ```
 
-## Run on Windows
+The APK is generated at:
 
-1. Install and open Android Studio.
-2. Select **Open** and choose this project folder.
-3. Wait for Gradle Sync and accept any prompt to install Android SDK Platform 35 or Build Tools 35.
-4. If Android Studio asks for a Gradle JDK, open **File > Settings > Build, Execution, Deployment > Build Tools > Gradle** and select the bundled JDK 17.
-5. Connect an Android phone with USB debugging enabled, or create an emulator in **Tools > Device Manager**.
-6. Select the device and click **Run**.
-7. Allow microphone access when prompted.
-
-To build from Command Prompt or PowerShell after the SDK is configured:
-
-```bat
-gradlew.bat assembleDebug
+```text
+app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`.
+On Windows, use `gradlew.bat assembleDebug`.
 
-## Optional: add a Sarvam API key
+## Using captioned calls
 
-After Android Studio's first sync, open `local.properties` in the project root and add:
-
-```properties
-SARVAM_API_KEY=PASTE_YOUR_SARVAM_API_KEY_HERE
-```
-
-Replace the placeholder, then rebuild the app. Alternatively, define a `SARVAM_API_KEY` environment variable before starting Android Studio.
-
-`local.properties` is ignored by Git. This demo compiles the key into the APK, so it can be extracted by a determined user. A production app should store the key on a backend and have the Android app call that backend.
-
-## Using the app
-
-### Make a call
-
-1. Enter a phone number, including its country code when needed.
-2. Tap **Open phone dialer**.
-3. Confirm the call in the Android phone app.
-
-### Use free live captions
-
-1. Build without `SARVAM_API_KEY` or leave the placeholder unchanged.
-2. Choose the spoken language. With **Automatic detection**, newer recognition services may detect it while older services use the phone's default speech language.
-3. Tap **Start live captions** and speak.
-4. Tap **Stop live captions** when finished.
-
-If a language is unavailable, install its speech-recognition language pack in the phone's system settings or try automatic detection.
-
-### Use Sarvam transcription
-
-1. Add the Sarvam key and rebuild.
+1. Enter the destination in international E.164 form, such as `+14155550123`.
 2. Choose the spoken language and output mode.
-3. Tap **Start recording**, speak, and tap **Stop and transcribe**. Recording stops automatically after 30 seconds.
+3. Tap **Start captioned call**.
+4. Allow microphone access.
+5. Speak after the remote person answers.
+6. The remote transcript is labeled **Caller**.
+7. If Sarvam's caption connection fails, enable speakerphone when prompted so the on-device fallback can listen acoustically.
+8. Tap **End call** when finished.
+
+An emulator must have microphone input enabled. A physical phone usually gives a better echo and audio-routing test.
+
+## Local speech and recording
+
+When no local `SARVAM_API_KEY` is present, **Start live captions** uses the device's speech recognizer for nearby speech.
+
+When a local `SARVAM_API_KEY` is present, the same button records up to 30 seconds and uploads the WAV file to Sarvam's REST API. Recorded audio is kept only in app cache and deleted after transcription or cancellation.
+
+These local modes are independent of the Twilio call path.
+
+## Speakerphone captions for a carrier call
+
+1. Start or answer the call in the system Phone app.
+2. Enable speakerphone.
+3. Return to this app while keeping the call active.
+4. Choose the spoken language.
+5. Tap **Caption a speakerphone call**.
+6. Tap **Stop speakerphone captions** when finished.
+
+This route requires Android 12 or newer with an on-device recognizer and the selected offline language pack. It does not use Twilio or Sarvam, so there is no transcription API charge. It records only ambient microphone input; it does not bypass Android's protected call-audio path. Results depend on loudspeaker volume, echo, background noise, and whether the device allows concurrent microphone access during a call.
 
 ## Project structure
 
-- `MainActivity.kt` controls calling, permissions, transcription modes, and transcript actions.
-- `DeviceSpeechRecognizer.kt` provides the key-free live recognition route with partial results.
-- `WavRecorder.kt` records 16-bit, 16 kHz mono PCM audio and writes a WAV header.
-- `SarvamApiClient.kt` submits multipart audio to the Sarvam speech-to-text endpoint.
-- `activity_main.xml` contains the responsive Material interface.
-
-Recorded Sarvam audio is stored only in the app cache and deleted after transcription or cancellation.
+- `MainActivity.kt` coordinates permissions, Twilio call state, live captions, and local transcription.
+- `TwilioCallManager.kt` wraps the Twilio Voice Android call lifecycle.
+- `VoipApiClient.kt` requests short-lived access tokens and receives captions by WebSocket.
+- `DeviceSpeechRecognizer.kt` provides device speech recognition.
+- `WavRecorder.kt` creates 16-bit, 16 kHz mono WAV recordings.
+- `SarvamApiClient.kt` uses Sarvam's REST transcription endpoint.
+- `backend/src/server.js` issues Twilio tokens, serves TwiML, consumes Media Streams, and connects to Sarvam realtime STT.
 
 ## Troubleshooting
 
-**Free captions say that no recognizer is installed**
+**The app says captioned calling is not configured**
 
-Install or enable the phone's system speech-recognition service. Google Speech Services is commonly available on Android devices with Google Play services.
+Add both `VOIP_BACKEND_URL` and `VOIP_DEMO_KEY` to `local.properties`, then rebuild and reinstall the app.
 
-**Free recognition requests a network connection**
+**The backend returns HTTP 401**
 
-Install the selected language's offline speech pack, or allow the device recognition provider to use the internet. Android treats the offline flag as a preference, so provider behavior varies.
+The Android `VOIP_DEMO_KEY` does not match `BACKEND_DEMO_KEY`.
 
-**Sarvam returns 403**
+**Twilio rejects the call on a trial account**
 
-Confirm that the key is correct and enabled for Speech to Text in the Sarvam account.
+Verify the destination number in Twilio, confirm the Twilio caller ID, and check whether Twilio permits the destination country for the account.
 
-**Gradle cannot find the Android SDK**
+**Twilio reports an application error**
 
-Open the project once in Android Studio so it writes the correct `sdk.dir` to `local.properties`.
+Confirm the TwiML App uses the public HTTPS `/twiml/voice` URL with POST. Check backend logs and verify all environment values.
 
-**No speech is captured on an emulator**
+**The call connects but captions do not appear**
 
-Enable microphone input in the emulator's extended controls or test on a physical phone.
+Check that the host supports WebSockets, `PUBLIC_BASE_URL` exactly matches the public HTTPS origin, and the backend Sarvam key has realtime STT access. Inspect backend logs for Twilio Media Stream or Sarvam errors.
+
+**Sarvam REST transcription returns 403**
+
+Confirm the optional Android `SARVAM_API_KEY` is correct and enabled for Speech to Text.
+
+## Security and production work
+
+This is a trial prototype, not a production telephone service. Before production use, add user authentication, per-user authorization, rate limits, persistent session storage, abuse prevention, monitoring, consent/recording notices, emergency-call handling, privacy retention controls, and the telecom/legal requirements for each operating region.
 
 ## References
 
-- [Sarvam Speech to Text REST API](https://docs.sarvam.ai/api/api-guides-tutorials/speech-to-text/rest-api)
-- [Android SpeechRecognizer](https://developer.android.com/reference/android/speech/SpeechRecognizer)
-- [Android RecognizerIntent](https://developer.android.com/reference/android/speech/RecognizerIntent)
-- [Android audio-input sharing and call-capture rules](https://developer.android.com/media/platform/sharing-audio-input)
-- [Android default dialer documentation](https://developer.android.com/develop/connectivity/telecom/dialer-app)
+- [Twilio Voice Android SDK](https://www.twilio.com/docs/voice/sdks/android)
+- [Twilio Media Streams](https://www.twilio.com/docs/voice/media-streams)
+- [Sarvam realtime Speech to Text](https://docs.sarvam.ai/api/api-guides-tutorials/speech-to-text/realtime-streaming)
+- [Sarvam REST Speech to Text](https://docs.sarvam.ai/api/api-guides-tutorials/speech-to-text/rest-api)
+- [Android audio-input sharing](https://developer.android.com/media/platform/sharing-audio-input)

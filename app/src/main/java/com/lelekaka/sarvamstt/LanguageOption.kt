@@ -9,6 +9,13 @@ data class LanguageOption(
     val deviceCode: String
         get() = if (code == "od-IN") "or-IN" else code
 
+    val streamingCode: String
+        get() = when (code) {
+            "unknown" -> "auto"
+            "od-IN" -> "or-IN"
+            else -> code
+        }
+
     companion object {
         val supported = listOf(
             LanguageOption("Automatic detection", "unknown"),

@@ -12,11 +12,23 @@ val localProperties = Properties().apply {
     }
 }
 
-val sarvamApiKey = (
-    localProperties.getProperty("SARVAM_API_KEY")
-        ?: System.getenv("SARVAM_API_KEY")
-        ?: "PASTE_YOUR_SARVAM_API_KEY_HERE"
-).replace("\\", "\\\\").replace("\"", "\\\"")
+fun configurationValue(name: String, fallback: String): String =
+    (localProperties.getProperty(name) ?: System.getenv(name) ?: fallback)
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+
+val sarvamApiKey = configurationValue(
+    "SARVAM_API_KEY",
+    "PASTE_YOUR_SARVAM_API_KEY_HERE",
+)
+val voipBackendUrl = configurationValue(
+    "VOIP_BACKEND_URL",
+    "PASTE_YOUR_HTTPS_BACKEND_URL_HERE",
+)
+val voipDemoKey = configurationValue(
+    "VOIP_DEMO_KEY",
+    "PASTE_YOUR_DEMO_KEY_HERE",
+)
 
 android {
     namespace = "com.lelekaka.sarvamstt"
@@ -30,6 +42,8 @@ android {
         versionName = "1.1.0"
 
         buildConfigField("String", "SARVAM_API_KEY", "\"$sarvamApiKey\"")
+        buildConfigField("String", "VOIP_BACKEND_URL", "\"$voipBackendUrl\"")
+        buildConfigField("String", "VOIP_DEMO_KEY", "\"$voipDemoKey\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -61,6 +75,7 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.twilio:voice-android:6.10.6")
 
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

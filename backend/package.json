@@ -1,0 +1,19 @@
+{
+  "name": "indic-call-captions-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "check": "node --check src/server.js"
+  },
+  "dependencies": {
+    "dotenv": "^17.2.3",
+    "express": "^5.1.0",
+    "twilio": "^5.8.0",
+    "ws": "^8.18.3"
+  }
+}

@@ -30,13 +30,20 @@ class DeviceSpeechRecognizer(
     private var active = false
     private var usingOnDeviceEngine = false
     private var standardFallbackAttempted = false
+    private var allowStandardRecognizer = true
 
-    fun start(languageCode: String): Boolean {
+    fun start(languageCode: String, requireOnDevice: Boolean = false): Boolean {
         check(Looper.myLooper() == Looper.getMainLooper()) {
             "Device speech recognition must start on the main thread."
         }
         val hasOnDeviceRecognizer = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)
+        if (requireOnDevice && !hasOnDeviceRecognizer) {
+            listener.onError(
+                "On-device speech recognition is unavailable. Install an offline speech pack or use Android 12 or newer.",
+            )
+            return false
+        }
         if (!hasOnDeviceRecognizer && !SpeechRecognizer.isRecognitionAvailable(appContext)) {
             listener.onError("No device speech-recognition service is installed.")
             return false
@@ -46,6 +53,7 @@ class DeviceSpeechRecognizer(
         this.languageCode = languageCode
         completedSegments.clear()
         standardFallbackAttempted = false
+        allowStandardRecognizer = !requireOnDevice
 
         val onDeviceRecognizer = if (
             hasOnDeviceRecognizer
@@ -56,6 +64,10 @@ class DeviceSpeechRecognizer(
         }
 
         usingOnDeviceEngine = onDeviceRecognizer != null
+        if (requireOnDevice && onDeviceRecognizer == null) {
+            listener.onError("The on-device speech recognizer could not start.")
+            return false
+        }
         recognizer = onDeviceRecognizer ?: runCatching {
             SpeechRecognizer.createSpeechRecognizer(appContext)
         }.getOrElse {
@@ -162,6 +174,7 @@ class DeviceSpeechRecognizer(
 
         if (
             usingOnDeviceEngine &&
+            allowStandardRecognizer &&
             !standardFallbackAttempted &&
             error in LANGUAGE_MODEL_ERRORS &&
             SpeechRecognizer.isRecognitionAvailable(appContext)
