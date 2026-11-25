@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: indic-call-captions-backend
+    runtime: node
+    plan: free
+    rootDir: backend
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: BACKEND_DEMO_KEY
+        sync: false
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_API_KEY_SID
+        sync: false
+      - key: TWILIO_API_KEY_SECRET
+        sync: false
+      - key: TWILIO_TWIML_APP_SID
+        sync: false
+      - key: TWILIO_CALLER_ID
+        sync: false
+      - key: SARVAM_API_KEY
+        sync: false
+      - key: VALIDATE_TWILIO_SIGNATURES
+        value: "true"

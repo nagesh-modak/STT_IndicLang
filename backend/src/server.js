@@ -28,6 +28,7 @@ const VALIDATE_TWILIO_SIGNATURES =
   process.env.VALIDATE_TWILIO_SIGNATURES !== "false";
 const SESSION_TTL_MS = 60 * 60 * 1000;
 const MAX_BUFFERED_AUDIO_MESSAGES = 100;
+const MAX_LOCAL_AUDIO_MESSAGE_BYTES = 64 * 1024;
 const TOKEN_CLOCK_SKEW_SECONDS = 120;
 const ALLOWED_MODES = new Set([
   "transcribe",
@@ -187,6 +188,7 @@ app.use((error, _request, response, _next) => {
 const server = http.createServer(app);
 const captionWebSocketServer = new WebSocketServer({ noServer: true });
 const mediaWebSocketServer = new WebSocketServer({ noServer: true });
+const localTranscriptionWebSocketServer = new WebSocketServer({ noServer: true });
 
 server.on("upgrade", (request, socket, head) => {
   const requestUrl = new URL(request.url, PUBLIC_BASE_URL);
@@ -223,6 +225,27 @@ server.on("upgrade", (request, socket, head) => {
     return;
   }
 
+  if (requestUrl.pathname === "/local-transcription") {
+    if (!safeEqual(request.headers["x-demo-key"], process.env.BACKEND_DEMO_KEY)) {
+      rejectUpgrade(socket, 401, "Unauthorized");
+      return;
+    }
+    const languageCode = sanitizeLanguage(requestUrl.searchParams.get("languageCode"));
+    const mode = ALLOWED_MODES.has(requestUrl.searchParams.get("mode"))
+      ? requestUrl.searchParams.get("mode")
+      : "transcribe";
+
+    localTranscriptionWebSocketServer.handleUpgrade(request, socket, head, (webSocket) => {
+      localTranscriptionWebSocketServer.emit(
+        "connection",
+        webSocket,
+        request,
+        { languageCode, mode },
+      );
+    });
+    return;
+  }
+
   rejectUpgrade(socket, 404, "Not found");
 });
 
@@ -236,6 +259,91 @@ captionWebSocketServer.on("connection", (webSocket, _request, session) => {
     logEvent("caption_socket_closed", { session: sessionRef(session) });
   });
 });
+
+localTranscriptionWebSocketServer.on(
+  "connection",
+  (clientSocket, _request, { languageCode, mode }) => {
+    const sarvamSocket = new WebSocket(
+      `wss://api.sarvam.ai/speech-to-text-realtime/ws?${new URLSearchParams({
+        language_code: languageCode,
+        model: "saaras:v4",
+        mode,
+        encoding: "linear16",
+        sample_rate: "16000",
+        endpointing: "vad",
+      }).toString()}`,
+      { headers: { "api-subscription-key": process.env.SARVAM_API_KEY } },
+    );
+    const bufferedAudio = [];
+    let closed = false;
+
+    const closeSarvam = () => {
+      if (closed) return;
+      closed = true;
+      if (sarvamSocket.readyState === WebSocket.OPEN) {
+        sarvamSocket.send(JSON.stringify({ event: "end" }));
+        sarvamSocket.close(1000, "Local transcription stopped");
+      } else if (sarvamSocket.readyState === WebSocket.CONNECTING) {
+        sarvamSocket.terminate();
+      }
+    };
+
+    sarvamSocket.on("open", () => {
+      logEvent("local_sarvam_stream_connected", { languageCode, mode });
+      sendJson(clientSocket, { type: "ready" });
+      for (const audio of bufferedAudio.splice(0)) sendAudio(sarvamSocket, audio);
+    });
+    sarvamSocket.on("message", (rawMessage) => {
+      const message = parseJson(rawMessage);
+      if (!message) return;
+      const eventType = String(message.type || message.event || "");
+      if (eventType === "error") {
+        sendJson(clientSocket, {
+          type: "error",
+          message: message.message || "Sarvam live transcription failed.",
+        });
+        return;
+      }
+      const text = String(
+        message.transcript ?? message.text ?? message.data?.transcript ?? message.data?.text ?? "",
+      ).trim();
+      if (!text) return;
+      sendJson(clientSocket, {
+        type: eventType.endsWith(".final") || message.is_final === true || message.isFinal === true
+          ? "final"
+          : "partial",
+        text,
+        language: message.language ?? message.language_code ?? message.data?.language_code ?? null,
+      });
+    });
+    sarvamSocket.on("error", (error) => {
+      console.error("Local Sarvam stream error:", error.message);
+      sendJson(clientSocket, { type: "error", message: "Sarvam connection failed." });
+    });
+    sarvamSocket.on("close", () => {
+      closed = true;
+      logEvent("local_sarvam_stream_closed", { languageCode, mode });
+      if (clientSocket.readyState === WebSocket.OPEN) clientSocket.close(1000, "Sarvam closed");
+    });
+
+    clientSocket.on("message", (rawMessage) => {
+      const message = parseJson(rawMessage);
+      if (!message || message.event !== "audio_input" || typeof message.audio !== "string") return;
+      if (message.audio.length > MAX_LOCAL_AUDIO_MESSAGE_BYTES) {
+        clientSocket.close(1009, "Audio message too large");
+        return;
+      }
+      if (sarvamSocket.readyState === WebSocket.OPEN) {
+        sendAudio(sarvamSocket, message.audio);
+      } else if (sarvamSocket.readyState === WebSocket.CONNECTING &&
+          bufferedAudio.length < MAX_BUFFERED_AUDIO_MESSAGES) {
+        bufferedAudio.push(message.audio);
+      }
+    });
+    clientSocket.on("close", closeSarvam);
+    clientSocket.on("error", closeSarvam);
+  },
+);
 
 mediaWebSocketServer.on("connection", (twilioSocket) => {
   let session = null;
@@ -412,6 +520,14 @@ function createSarvamStream(session, track) {
       }
     },
   };
+}
+
+function parseJson(rawMessage) {
+  try {
+    return JSON.parse(rawMessage.toString());
+  } catch {
+    return null;
+  }
 }
 
 function sendAudio(socket, audio) {

@@ -10,6 +10,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.view.View
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,11 +29,12 @@ class MainActivity : AppCompatActivity() {
     private val recorder = WavRecorder()
     private val apiClient = SarvamApiClient()
     private val voipApiClient = VoipApiClient()
+    private val liveSarvamApiClient = LiveSarvamApiClient()
+    private val liveAudioRecorder = LiveAudioRecorder()
     private val recordingExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hasSarvamKey: Boolean
-        get() = BuildConfig.SARVAM_API_KEY.isNotBlank() &&
-            !BuildConfig.SARVAM_API_KEY.contains("PASTE_YOUR")
+        get() = liveSarvamApiClient.isConfigured
 
     private val deviceSpeechRecognizerDelegate = lazy {
         DeviceSpeechRecognizer(this, object : DeviceSpeechRecognizer.Listener {
@@ -140,6 +143,7 @@ class MainActivity : AppCompatActivity() {
     private var activeApiCall: Call? = null
     private var activeVoipRequest: Call? = null
     private var captionSocket: WebSocket? = null
+    private var liveSarvamSocket: WebSocket? = null
     private var isSarvamRecording = false
     private var isDeviceListening = false
     private var freeRecognizerIsOnDevice = false
@@ -155,8 +159,12 @@ class MainActivity : AppCompatActivity() {
     private var transcribeAfterStop = false
     private var recordingStartedAt = 0L
     private var pendingMicrophoneAction = PendingMicrophoneAction.NONE
+    private var selectedLocalEngine = LocalTranscriptionEngine.DEVICE
+    private var isResettingEngineSelection = false
     private val finalizedCaptionLines = mutableListOf<String>()
     private val partialCaptions = linkedMapOf<String, String>()
+    private val liveSarvamFinalizedLines = mutableListOf<String>()
+    private var liveSarvamPartial = ""
 
     private val microphonePermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -210,6 +218,42 @@ class MainActivity : AppCompatActivity() {
             android.R.layout.simple_spinner_dropdown_item,
             LanguageOption.supported,
         )
+        binding.transcriptionEngineSpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            LocalTranscriptionEngine.entries,
+        )
+        binding.transcriptionEngineSpinner.onItemSelectedListener =
+            object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>,
+                    view: View?,
+                    position: Int,
+                    id: Long,
+                ) {
+                    if (isResettingEngineSelection) return
+                    val engine = LocalTranscriptionEngine.entries[position]
+                    if (engine.usesSarvamApi && !hasSarvamKey) {
+                        binding.statusText.setText(R.string.sarvam_engine_not_configured)
+                        Toast.makeText(
+                            this@MainActivity,
+                            R.string.sarvam_engine_not_configured,
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        isResettingEngineSelection = true
+                        binding.transcriptionEngineSpinner.setSelection(
+                            LocalTranscriptionEngine.DEVICE.ordinal,
+                        )
+                        isResettingEngineSelection = false
+                        return
+                    }
+                    selectedLocalEngine = engine
+                    configureEngineStatus()
+                    updateControls()
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>) = Unit
+            }
         binding.modeSpinner.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_dropdown_item,
@@ -273,29 +317,38 @@ class MainActivity : AppCompatActivity() {
             PackageManager.PERMISSION_GRANTED
 
     private fun configureEngineStatus() {
+        val isSarvamSelected = selectedLocalEngine.usesSarvamApi
         binding.engineStatusText.setText(
             when {
-                voipApiClient.isConfigured && hasSarvamKey -> R.string.engine_sarvam_and_voip
+                voipApiClient.isConfigured && isSarvamSelected -> R.string.engine_sarvam_and_voip
                 voipApiClient.isConfigured -> R.string.engine_voip_sarvam
-                hasSarvamKey -> R.string.engine_sarvam
+                isSarvamSelected -> R.string.engine_sarvam
                 else -> R.string.engine_free
             },
         )
-        binding.freeModeNote.isVisible = !hasSarvamKey
-        if (!hasSarvamKey) {
-            binding.freeModeNote.setText(
-                if (voipApiClient.isConfigured) {
-                    R.string.free_mode_with_voip_note
-                } else {
-                    R.string.free_mode_note
-                },
-            )
-            binding.modeSpinner.setSelection(0)
-        }
+        binding.freeModeNote.isVisible = true
+        binding.freeModeNote.setText(
+            when {
+                isSarvamSelected -> R.string.sarvam_engine_note
+                !hasSarvamKey && voipApiClient.isConfigured -> R.string.free_mode_with_voip_note
+                !hasSarvamKey -> R.string.free_mode_note
+                else -> R.string.device_engine_note
+            },
+        )
+        if (!hasSarvamKey) binding.modeSpinner.setSelection(0)
     }
 
     private fun startTranscription() {
-        if (hasSarvamKey) startSarvamRecording() else startDeviceTranscription()
+        when (selectedLocalEngine) {
+            LocalTranscriptionEngine.DEVICE -> startDeviceTranscription()
+            LocalTranscriptionEngine.SARVAM -> {
+                if (hasSarvamKey) {
+                    startSarvamRecording()
+                } else {
+                    binding.statusText.setText(R.string.sarvam_engine_not_configured)
+                }
+            }
+        }
     }
 
     private fun startDeviceTranscription() {
@@ -376,50 +429,98 @@ class MainActivity : AppCompatActivity() {
     private fun startSarvamRecording() {
         if (isSarvamRecording || isDeviceListening || isUploading || isVoipBusy()) return
 
-        val recordingFile = File(cacheDir, "sarvam-recording-${System.currentTimeMillis()}.wav")
-        currentRecording = recordingFile
-        transcribeAfterStop = false
+        val language = binding.languageSpinner.selectedItem as LanguageOption
+        val mode = binding.modeSpinner.selectedItem as OutputMode
+        liveSarvamFinalizedLines.clear()
+        liveSarvamPartial = ""
+        binding.transcriptText.text = ""
         isSarvamRecording = true
-        recordingStartedAt = System.currentTimeMillis()
-        binding.progressBar.progress = 0
-        mainHandler.post(recordingTimer)
+        binding.progressBar.isIndeterminate = true
+        binding.statusText.setText(R.string.starting_sarvam_live_transcription)
         updateControls()
 
-        recordingExecutor.execute {
-            val result = runCatching { recorder.record(recordingFile) }
-            mainHandler.post {
-                if (isActivityDestroyed) {
-                    recordingFile.delete()
-                    return@post
+        liveSarvamSocket = liveSarvamApiClient.open(
+            languageCode = language.code,
+            mode = mode.apiValue,
+            listener = object : LiveSarvamApiClient.Listener {
+                override fun onReady() = onMain {
+                    if (!isSarvamRecording) return@onMain
+                    binding.statusText.setText(R.string.listening_sarvam_live)
+                    recordingExecutor.execute {
+                        val result = runCatching {
+                            liveAudioRecorder.capture { audio ->
+                                liveSarvamSocket?.let { socket ->
+                                    liveSarvamApiClient.sendAudio(socket, audio)
+                                }
+                            }
+                        }
+                        onMain {
+                            if (result.isFailure && isSarvamRecording) {
+                                stopSarvamLiveWithError(
+                                    result.exceptionOrNull()?.message
+                                        ?: "The microphone connection was lost.",
+                                )
+                            }
+                        }
+                    }
                 }
-                isSarvamRecording = false
-                mainHandler.removeCallbacks(recordingTimer)
-                if (result.isFailure) {
-                    recordingFile.delete()
-                    binding.statusText.text = getString(
-                        R.string.recording_failed,
-                        result.exceptionOrNull()?.message ?: "Unknown error",
-                    )
-                    updateControls()
-                } else if (transcribeAfterStop) {
-                    uploadRecording(recordingFile)
-                } else {
-                    recordingFile.delete()
-                    binding.statusText.setText(R.string.recording_cancelled)
+
+                override fun onTranscript(text: String, isFinal: Boolean) = onMain {
+                    if (!isSarvamRecording) return@onMain
+                    if (isFinal) {
+                        liveSarvamFinalizedLines += text
+                        liveSarvamPartial = ""
+                    } else {
+                        liveSarvamPartial = text
+                    }
+                    binding.transcriptText.text = (liveSarvamFinalizedLines + liveSarvamPartial)
+                        .filter(String::isNotBlank)
+                        .joinToString("\n")
                     updateControls()
                 }
-            }
-        }
+
+                override fun onFailure(message: String) = onMain {
+                    if (isSarvamRecording) stopSarvamLiveWithError(message)
+                }
+
+                override fun onClosed() = onMain {
+                    if (!isSarvamRecording) return@onMain
+                    isSarvamRecording = false
+                    liveAudioRecorder.stop()
+                    liveSarvamSocket = null
+                    binding.progressBar.isIndeterminate = false
+                    binding.statusText.setText(R.string.sarvam_live_transcription_complete)
+                    updateControls()
+                }
+            },
+        )
     }
 
     private fun stopSarvamRecording(andTranscribe: Boolean) {
         if (!isSarvamRecording) return
-        transcribeAfterStop = andTranscribe
-        recorder.stop()
+        isSarvamRecording = false
+        liveAudioRecorder.stop()
+        liveSarvamSocket?.close(1000, "Local transcription stopped")
+        liveSarvamSocket = null
+        binding.progressBar.isIndeterminate = false
         binding.statusText.setText(
-            if (andTranscribe) R.string.processing else R.string.recording_cancelled,
+            if (andTranscribe) {
+                R.string.sarvam_live_transcription_stopped
+            } else {
+                R.string.transcription_cancelled
+            },
         )
-        updateControls(stopping = true)
+        updateControls()
+    }
+
+    private fun stopSarvamLiveWithError(message: String) {
+        isSarvamRecording = false
+        liveAudioRecorder.stop()
+        liveSarvamSocket?.cancel()
+        liveSarvamSocket = null
+        binding.progressBar.isIndeterminate = false
+        binding.statusText.text = getString(R.string.transcription_failed, message)
+        updateControls()
     }
 
     private fun uploadRecording(audioFile: File) {
@@ -687,17 +788,18 @@ class MainActivity : AppCompatActivity() {
         binding.recordButton.isEnabled = !isUploading && !stopping && !voipBusy
         binding.recordButton.setText(
             when {
-                isSarvamRecording -> R.string.stop_and_transcribe
+                isSarvamRecording -> R.string.stop_live_transcription
                 isDeviceListening -> R.string.stop_live_transcription
-                hasSarvamKey -> R.string.record
+                selectedLocalEngine.usesSarvamApi -> R.string.record
                 else -> R.string.start_live_transcription
             },
         )
         binding.cancelButton.isVisible = isCapturing
         binding.cancelButton.isEnabled = !stopping
         binding.languageSpinner.isEnabled = !isCapturing && !isUploading && !voipBusy
+        binding.transcriptionEngineSpinner.isEnabled = !isCapturing && !isUploading && !voipBusy
         binding.modeSpinner.isEnabled =
-            (hasSarvamKey || voipApiClient.isConfigured) &&
+            (selectedLocalEngine.usesSarvamApi || voipApiClient.isConfigured) &&
                 !isCapturing &&
                 !isUploading &&
                 !voipBusy
@@ -734,6 +836,8 @@ class MainActivity : AppCompatActivity() {
         isActivityDestroyed = true
         mainHandler.removeCallbacks(recordingTimer)
         recorder.stop()
+        liveAudioRecorder.stop()
+        liveSarvamSocket?.cancel()
         if (deviceSpeechRecognizerDelegate.isInitialized()) deviceSpeechRecognizer.destroy()
         activeApiCall?.cancel()
         activeVoipRequest?.cancel()

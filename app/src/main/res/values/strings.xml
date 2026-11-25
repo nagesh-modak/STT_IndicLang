@@ -3,8 +3,8 @@
     <string name="title">Indic Call &amp; Captions</string>
     <string name="subtitle">Call, caption conversations, and transcribe Indian languages</string>
     <string name="engine_sarvam">Transcription engine: Sarvam AI</string>
-    <string name="engine_free">Transcription engine: free device speech recognition</string>
-    <string name="engine_voip_sarvam">Calls: Twilio + Sarvam • Local speech: device recognizer</string>
+    <string name="engine_free">Transcription engine: Google / device speech recognition</string>
+    <string name="engine_voip_sarvam">Calls: Twilio + Sarvam • Local speech: Google / device recognizer</string>
     <string name="engine_sarvam_and_voip">Calls: Twilio + Sarvam • Local speech: Sarvam AI</string>
     <string name="call_section_title">Captioned phone call</string>
     <string name="phone_number_hint">Phone number with country code (for example, +14155550123)</string>
@@ -40,6 +40,7 @@
     <string name="caller_device_caption">Caller (device): %1$s</string>
     <string name="captions_section_title">Live captions &amp; transcription</string>
     <string name="language_label">Spoken language</string>
+    <string name="local_engine_label">Local transcription engine</string>
     <string name="mode_label">Output mode</string>
     <string name="ready">Ready</string>
     <string name="record">Start recording</string>
@@ -57,6 +58,10 @@
     <string name="processing">Uploading and transcribing…</string>
     <string name="recording_cancelled">Recording cancelled</string>
     <string name="transcription_cancelled">Live transcription cancelled</string>
+    <string name="starting_sarvam_live_transcription">Connecting to Sarvam live transcription…</string>
+    <string name="listening_sarvam_live">Listening with Sarvam live transcription…</string>
+    <string name="sarvam_live_transcription_complete">Sarvam live transcription complete</string>
+    <string name="sarvam_live_transcription_stopped">Sarvam live transcription stopped</string>
     <string name="transcription_complete">Transcription complete • %1$s</string>
     <string name="transcription_complete_no_language">Transcription complete</string>
     <string name="microphone_permission_required">Microphone permission is required for voice calls and speech transcription.</string>
@@ -79,6 +84,9 @@
     <string name="free_transcription_complete">Live transcription complete</string>
     <string name="free_transcription_failed">Free transcription failed: %1$s</string>
     <string name="no_speech_detected">No speech was detected.</string>
-    <string name="free_mode_note">No Sarvam key was found, so the app will use your device recognizer. Sarvam translation and special output modes are unavailable.</string>
+    <string name="device_engine_note">Live transcription uses the installed Google or device speech-recognition service. It does not send audio to Sarvam. Availability and supported languages depend on the phone.</string>
+    <string name="sarvam_engine_note">Sarvam receives live microphone audio and returns partial captions as you speak. The Sarvam API key stays on your configured backend; API usage charges may apply.</string>
+    <string name="sarvam_engine_not_configured">Sarvam live transcription is not configured. Add VOIP_BACKEND_URL and VOIP_DEMO_KEY to local.properties, then rebuild the app.</string>
+    <string name="free_mode_note">Sarvam is not configured, so the app will use your device recognizer. Sarvam translation and special output modes are unavailable.</string>
     <string name="free_mode_with_voip_note">Nearby speech uses the free device recognizer. Captioned calls use Sarvam through the configured backend, including the selected output mode.</string>
 </resources>
