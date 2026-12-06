@@ -43,6 +43,7 @@ if (!PUBLIC_BASE_URL.startsWith("https://")) {
 }
 
 const publicWebSocketBase = PUBLIC_BASE_URL.replace(/^https:/, "wss:");
+const twilioClient = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
 const sessions = new Map();
 const app = express();
 app.set("trust proxy", true);
@@ -100,6 +101,7 @@ app.post("/api/mobile-session", requireDemoKey, (request, response) => {
     createdAt: Date.now(),
     captionClients: new Set(),
     mediaSockets: new Set(),
+    conferenceName: `captions-${sessionId}`,
   });
 
   const AccessToken = twilio.jwt.AccessToken;
@@ -145,6 +147,34 @@ app.post("/api/mobile-session", requireDemoKey, (request, response) => {
   });
 });
 
+app.post("/api/call-participant", requireDemoKey, async (request, response) => {
+  const session = sessions.get(String(request.body.sessionId || ""));
+  const destination = normalizeE164(request.body.phoneNumber);
+  if (!session || !destination) {
+    response.status(400).json({ error: "Invalid call session or phone number." });
+    return;
+  }
+
+  try {
+    const participant = await twilioClient
+      .conferences(session.conferenceName)
+      .participants
+      .create({
+        from: process.env.TWILIO_CALLER_ID,
+        to: destination,
+        endConferenceOnExit: false,
+      });
+    logEvent("conference_participant_added", {
+      session: sessionRef(session),
+      participant: participant.callSid,
+    });
+    response.json({ ok: true });
+  } catch (error) {
+    console.error("Could not add conference participant:", error.message);
+    response.status(502).json({ error: "Could not call that participant." });
+  }
+});
+
 app.post("/twiml/voice", validateTwilioHttpRequest, (request, response) => {
   const sessionId = String(request.body.CaptionSessionId || "");
   const destination = normalizeE164(request.body.To);
@@ -171,11 +201,15 @@ app.post("/twiml/voice", validateTwilioHttpRequest, (request, response) => {
   });
   stream.parameter({ name: "CaptionSessionId", value: sessionId });
 
-  const dial = twiml.dial({
-    answerOnBridge: true,
-    callerId: process.env.TWILIO_CALLER_ID,
-  });
-  dial.number(destination);
+  const dial = twiml.dial();
+  dial.conference(
+    {
+      startConferenceOnEnter: true,
+      endConferenceOnExit: true,
+      beep: false,
+    },
+    session.conferenceName,
+  );
 
   response.type("text/xml").send(twiml.toString());
 });

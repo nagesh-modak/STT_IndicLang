@@ -47,6 +47,24 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    flavorDimensions += "experience"
+    productFlavors {
+        create("transcribe") {
+            dimension = "experience"
+            applicationIdSuffix = ".transcribe"
+            versionNameSuffix = "-transcribe"
+            buildConfigField("String", "APP_MODE", "\"transcribe\"")
+            resValue("string", "app_label", "Vaani Transcribe")
+        }
+        create("call") {
+            dimension = "experience"
+            applicationIdSuffix = ".call"
+            versionNameSuffix = "-call"
+            buildConfigField("String", "APP_MODE", "\"call\"")
+            resValue("string", "app_label", "Vaani Call")
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false

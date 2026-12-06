@@ -9,9 +9,17 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.ContactsContract
 import android.provider.Settings
 import android.view.View
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.widget.AdapterView
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.Spinner
+import android.text.InputType
+import androidx.appcompat.app.AlertDialog
 import android.widget.ArrayAdapter
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,6 +37,7 @@ class MainActivity : AppCompatActivity() {
     private val recorder = WavRecorder()
     private val apiClient = SarvamApiClient()
     private val voipApiClient = VoipApiClient()
+    private lateinit var callAudioController: CallAudioController
     private val liveSarvamApiClient = LiveSarvamApiClient()
     private val liveAudioRecorder = LiveAudioRecorder()
     private val recordingExecutor = Executors.newSingleThreadExecutor()
@@ -104,6 +113,11 @@ class MainActivity : AppCompatActivity() {
                 isVoipActive = true
                 binding.progressBar.isIndeterminate = false
                 binding.statusText.setText(R.string.call_connected)
+                binding.callStateText.setText(R.string.call_connected)
+                pendingInitialParticipant?.let {
+                    pendingInitialParticipant = null
+                    inviteParticipant(it)
+                }
                 if (pendingVoipDeviceFallback) {
                     startVoipDeviceFallback()
                 } else {
@@ -142,6 +156,8 @@ class MainActivity : AppCompatActivity() {
     private var currentRecording: File? = null
     private var activeApiCall: Call? = null
     private var activeVoipRequest: Call? = null
+    private var activeVoipSession: VoipApiClient.Session? = null
+    private var pendingInitialParticipant: String? = null
     private var captionSocket: WebSocket? = null
     private var liveSarvamSocket: WebSocket? = null
     private var isSarvamRecording = false
@@ -159,7 +175,10 @@ class MainActivity : AppCompatActivity() {
     private var transcribeAfterStop = false
     private var recordingStartedAt = 0L
     private var pendingMicrophoneAction = PendingMicrophoneAction.NONE
-    private var selectedLocalEngine = LocalTranscriptionEngine.DEVICE
+    private var selectedLocalEngine = LocalTranscriptionEngine.SARVAM
+    private var primaryLanguage = LanguageOption.supported[1]
+    private var activeTranscriptionLanguage = primaryLanguage
+    private var activeScreen = AppScreen.TRANSCRIBE
     private var isResettingEngineSelection = false
     private val finalizedCaptionLines = mutableListOf<String>()
     private val partialCaptions = linkedMapOf<String, String>()
@@ -184,6 +203,37 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val contactsPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            openContactPicker()
+        } else {
+            Toast.makeText(this, R.string.contacts_permission_required, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val contactPicker = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val contactUri = result.data?.data ?: return@registerForActivityResult
+        val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+            ContactsContract.CommonDataKinds.Phone.NUMBER,
+        )
+        contentResolver.query(contactUri, projection, null, null, null)?.use { cursor ->
+            if (!cursor.moveToFirst()) return@use
+            val name = cursor.getString(
+                cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME),
+            )
+            val number = cursor.getString(
+                cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.NUMBER),
+            )
+            binding.phoneNumberInput.setText(number)
+            binding.statusText.text = getString(R.string.contact_selected, name)
+        }
+    }
+
     private val recordingTimer = object : Runnable {
         override fun run() {
             if (!isSarvamRecording) return
@@ -205,15 +255,133 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        callAudioController = CallAudioController(this)
 
+        activeScreen = if (BuildConfig.APP_MODE == "call") AppScreen.CALL else AppScreen.TRANSCRIBE
         configureSpinners()
+        binding.screenToggleGroup.check(
+            if (activeScreen == AppScreen.CALL) R.id.callScreenButton else R.id.transcribeScreenButton,
+        )
         configureActions()
         configureEngineStatus()
         updateControls()
+        if (BuildConfig.APP_MODE == "transcribe") configureTranscribeOnlyScreen()
+        if (BuildConfig.APP_MODE == "call") configureCallOnlyScreen()
     }
+
+    private fun configureTranscribeOnlyScreen() {
+        binding.appTitle.isVisible = false
+        binding.appSubtitle.isVisible = false
+        binding.transcribeDescription.isVisible = false
+        binding.changeLanguageButton.isVisible = true
+        binding.transcriptionLanguageRow.isVisible = false
+        binding.transcriptionSettingsButton.isVisible = false
+        binding.recordingStatusRow.isVisible = false
+        binding.transcribePrompt.isVisible = true
+        binding.recordButton.isVisible = false
+        binding.cancelButton.isVisible = false
+        binding.statusText.isVisible = false
+        binding.progressBar.isVisible = false
+        binding.transcriptTitle.isVisible = false
+        binding.transcriptActions.isVisible = false
+        binding.transcriptText.minimumHeight = (resources.displayMetrics.heightPixels * 0.72f).toInt()
+        binding.transcribePrompt.setOnClickListener { binding.recordButton.performClick() }
+        binding.changeLanguageButton.setOnClickListener { openLanguageSettings() }
+        val preferences = getSharedPreferences("transcript_display", MODE_PRIVATE)
+        var textSize = preferences.getFloat("text_size_sp", 24f)
+        binding.transcriptText.textSize = textSize
+        val scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                textSize = (textSize * detector.scaleFactor).coerceIn(18f, 52f)
+                binding.transcriptText.textSize = textSize
+                preferences.edit().putFloat("text_size_sp", textSize).apply()
+                return true
+            }
+        })
+        binding.transcriptText.setOnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            scaleDetector.isInProgress
+        }
+        updateTranscribePrompt()
+    }
+
+    private fun configureCallOnlyScreen() {
+        binding.appTitle.isVisible = false
+        binding.appSubtitle.isVisible = false
+        binding.callScreenDescription.isVisible = false
+        binding.callModeLabel.isVisible = false
+        binding.callModeSpinner.isVisible = false
+        binding.speakerphoneNote.isVisible = false
+        binding.transcriptTitle.isVisible = false
+        binding.transcriptActions.isVisible = false
+        binding.callScreenTitle.text = "Who would you like to call?"
+        binding.phoneNumberLayout.hint = "Phone number"
+        binding.callButton.textSize = 22f
+    }
+
+    private fun localizedPleaseSpeak(): String =
+        when (activeTranscriptionLanguage.code) {
+            "hi-IN" -> "कृपया बोलें"
+            "mr-IN" -> "कृपया बोला"
+            "bn-IN" -> "দয়া করে বলুন"
+            "ta-IN" -> "தயவுசெய்து பேசுங்கள்"
+            "te-IN" -> "దయచేసి మాట్లాడండి"
+            "gu-IN" -> "કૃપા કરીને બોલો"
+            "pa-IN" -> "ਕਿਰਪਾ ਕਰਕੇ ਬੋਲੋ"
+            "ur-IN" -> "براہ کرم بولیں"
+            else -> "Please speak"
+        }
+
+    private fun updateTranscribePrompt() {
+        binding.recordingStatusText.text = localizedPleaseSpeak()
+    }
+
+    private fun localizedStartTranscription(): String =
+        when (activeTranscriptionLanguage.code) {
+            "hi-IN" -> "कैप्शन शुरू करने के लिए टैप करें"
+            "mr-IN" -> "कॅप्शन सुरू करण्यासाठी टॅप करा"
+            "bn-IN" -> "ক্যাপশন শুরু করতে ট্যাপ করুন"
+            "ta-IN" -> "வசனங்களைத் தொடங்க தட்டவும்"
+            "te-IN" -> "క్యాప్షన్లు ప్రారంభించడానికి నొక్కండి"
+            "gu-IN" -> "કૅપ્શન શરૂ કરવા ટેપ કરો"
+            "pa-IN" -> "ਕੈਪਸ਼ਨ ਸ਼ੁਰੂ ਕਰਨ ਲਈ ਟੈਪ ਕਰੋ"
+            "ur-IN" -> "کیپشن شروع کرنے کے لیے ٹیپ کریں"
+            else -> "Click to Caption"
+        }
+
+    private fun localizedStopTranscription(): String =
+        when (activeTranscriptionLanguage.code) {
+            "hi-IN" -> "कैप्शन रोकें"
+            "mr-IN" -> "कॅप्शन थांबवा"
+            "bn-IN" -> "ক্যাপশন বন্ধ করুন"
+            "ta-IN" -> "வசனங்களை நிறுத்தவும்"
+            "te-IN" -> "క్యాప్షన్లు ఆపండి"
+            "gu-IN" -> "કૅપ્શન બંધ કરો"
+            "pa-IN" -> "ਕੈਪਸ਼ਨ ਰੋਕੋ"
+            "ur-IN" -> "کیپشن روکیں"
+            else -> "Stop Captioning"
+        }
+
+    private fun localizedCancel(): String =
+        when (activeTranscriptionLanguage.code) {
+            "hi-IN" -> "रद्द करें"
+            "mr-IN" -> "रद्द करा"
+            "bn-IN" -> "বাতিল করুন"
+            "ta-IN" -> "ரத்துசெய்"
+            "te-IN" -> "రద్దు చేయండి"
+            "gu-IN" -> "રદ કરો"
+            "pa-IN" -> "ਰੱਦ ਕਰੋ"
+            "ur-IN" -> "منسوخ کریں"
+            else -> "Cancel"
+        }
 
     private fun configureSpinners() {
         binding.languageSpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            LanguageOption.supported,
+        )
+        binding.callLanguageSpinner.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_dropdown_item,
             LanguageOption.supported,
@@ -223,6 +391,19 @@ class MainActivity : AppCompatActivity() {
             android.R.layout.simple_spinner_dropdown_item,
             LocalTranscriptionEngine.entries,
         )
+        selectedLocalEngine = if (hasSarvamKey) {
+            LocalTranscriptionEngine.SARVAM
+        } else {
+            LocalTranscriptionEngine.DEVICE
+        }
+        binding.transcriptionEngineSpinner.setSelection(selectedLocalEngine.ordinal)
+        val languagePreferences = getSharedPreferences("transcription_languages", MODE_PRIVATE)
+        primaryLanguage = LanguageOption.supported[
+            languagePreferences.getInt("primary", 1).coerceIn(0, LanguageOption.supported.lastIndex)
+        ]
+        activeTranscriptionLanguage = primaryLanguage
+        binding.languageSpinner.setSelection(LanguageOption.supported.indexOf(primaryLanguage))
+        updateLanguageButtons()
         binding.transcriptionEngineSpinner.onItemSelectedListener =
             object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(
@@ -259,9 +440,87 @@ class MainActivity : AppCompatActivity() {
             android.R.layout.simple_spinner_dropdown_item,
             OutputMode.supported,
         )
+        binding.callModeSpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            OutputMode.supported,
+        )
+        binding.screenToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            activeScreen = if (checkedId == R.id.callScreenButton) AppScreen.CALL else AppScreen.TRANSCRIBE
+            showActiveScreen()
+            updateControls()
+        }
+        showActiveScreen()
     }
 
+    private fun showActiveScreen() {
+        val callOnly = BuildConfig.APP_MODE == "call"
+        binding.screenToggleGroup.isVisible = !callOnly && BuildConfig.APP_MODE != "transcribe"
+        binding.transcriptionScreen.isVisible = activeScreen == AppScreen.TRANSCRIBE
+        binding.callScreen.isVisible = activeScreen == AppScreen.CALL
+    }
+
+    private fun selectedLanguage(): LanguageOption =
+        if (activeScreen == AppScreen.CALL) {
+            binding.callLanguageSpinner.selectedItem as LanguageOption
+        } else {
+            activeTranscriptionLanguage
+        }
+
+    private fun updateLanguageButtons() {
+        binding.primaryLanguageButton.text = primaryLanguage.label
+        binding.primaryLanguageButton.isEnabled = true
+        binding.changeLanguageButton.text = getString(
+            R.string.change_language,
+        ) + ": " + primaryLanguage.label
+        updateTranscribePrompt()
+    }
+
+    private fun openLanguageSettings() {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(56, 8, 56, 8)
+        }
+        val primarySpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                LanguageOption.supported,
+            )
+            setSelection(LanguageOption.supported.indexOf(primaryLanguage))
+        }
+        layout.addView(primarySpinner)
+        AlertDialog.Builder(this)
+            .setTitle(R.string.language_settings)
+            .setMessage("Choose the language used for live captions")
+            .setView(layout)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                primaryLanguage = primarySpinner.selectedItem as LanguageOption
+                activeTranscriptionLanguage = primaryLanguage
+                getSharedPreferences("transcription_languages", MODE_PRIVATE)
+                    .edit()
+                    .putInt("primary", LanguageOption.supported.indexOf(primaryLanguage))
+                    .apply()
+                binding.languageSpinner.setSelection(
+                    LanguageOption.supported.indexOf(activeTranscriptionLanguage),
+                )
+                updateLanguageButtons()
+            }
+            .show()
+    }
+
+    private fun selectedOutputMode(): OutputMode =
+        if (activeScreen == AppScreen.CALL) {
+            binding.callModeSpinner.selectedItem as OutputMode
+        } else {
+            binding.modeSpinner.selectedItem as OutputMode
+        }
+
     private fun configureActions() {
+        binding.primaryLanguageButton.setOnClickListener { openLanguageSettings() }
+        binding.transcriptionSettingsButton.setOnClickListener { openLanguageSettings() }
         binding.recordButton.setOnClickListener {
             when {
                 isUploading || isVoipConnecting || isVoipActive -> Unit
@@ -284,6 +543,23 @@ class MainActivity : AppCompatActivity() {
                 else -> requestMicrophone(PendingMicrophoneAction.CALL)
             }
         }
+        binding.endCallButton.setOnClickListener { endCaptionedCall() }
+        binding.callContactButton.setOnClickListener { chooseContact() }
+        binding.callSpeakerButton.setOnClickListener {
+            if (!isVoipActive) return@setOnClickListener
+            val speakerWillBeOn = !callAudioController.isSpeakerphoneOn
+            if (callAudioController.setSpeakerphone(speakerWillBeOn)) {
+                Toast.makeText(
+                    this,
+                    getString(if (speakerWillBeOn) R.string.speaker_on else R.string.speaker_off),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            } else {
+                Toast.makeText(this, "Speaker is not available on this device.", Toast.LENGTH_SHORT).show()
+            }
+            updateControls()
+        }
+        binding.addParticipantButton.setOnClickListener { showAddParticipantDialog() }
         binding.speakerphoneButton.setOnClickListener {
             when (deviceCaptureMode) {
                 DeviceCaptureMode.SPEAKERPHONE,
@@ -316,6 +592,22 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
+    private fun chooseContact() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            openContactPicker()
+        } else {
+            contactsPermission.launch(Manifest.permission.READ_CONTACTS)
+        }
+    }
+
+    private fun openContactPicker() {
+        contactPicker.launch(
+            Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI),
+        )
+    }
+
     private fun configureEngineStatus() {
         val isSarvamSelected = selectedLocalEngine.usesSarvamApi
         binding.engineStatusText.setText(
@@ -335,7 +627,10 @@ class MainActivity : AppCompatActivity() {
                 else -> R.string.device_engine_note
             },
         )
-        if (!hasSarvamKey) binding.modeSpinner.setSelection(0)
+        if (!hasSarvamKey) {
+            binding.modeSpinner.setSelection(0)
+            binding.callModeSpinner.setSelection(0)
+        }
     }
 
     private fun startTranscription() {
@@ -353,7 +648,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startDeviceTranscription() {
         if (isDeviceListening || isSarvamRecording || isUploading || isVoipBusy()) return
-        val language = binding.languageSpinner.selectedItem as LanguageOption
+        val language = selectedLanguage()
         deviceCaptureMode = DeviceCaptureMode.LOCAL
         deviceCaptionPrefix = ""
         binding.transcriptText.text = ""
@@ -367,7 +662,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startSpeakerphoneTranscription() {
         if (isDeviceListening || isSarvamRecording || isUploading || isVoipBusy()) return
-        val language = binding.languageSpinner.selectedItem as LanguageOption
+        val language = selectedLanguage()
         deviceCaptureMode = DeviceCaptureMode.SPEAKERPHONE
         deviceCaptionPrefix = ""
         binding.transcriptText.text = ""
@@ -382,7 +677,7 @@ class MainActivity : AppCompatActivity() {
         if (!isVoipActive || isDeviceListening) return
         pendingVoipDeviceFallback = false
         pendingVoipFallbackReason = ""
-        val language = binding.languageSpinner.selectedItem as LanguageOption
+        val language = selectedLanguage()
         deviceCaptureMode = DeviceCaptureMode.VOIP_FALLBACK
         deviceCaptionPrefix = transcriptOrNull().orEmpty()
         binding.statusText.text = getString(R.string.starting_call_device_fallback, reason)
@@ -395,9 +690,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderDeviceCallerCaption(text: String) {
         val deviceLine = getString(R.string.caller_device_caption, text)
-        binding.transcriptText.text = listOf(deviceCaptionPrefix, deviceLine)
-            .filter(String::isNotBlank)
-            .joinToString("\n")
+        showCaptionText(
+            listOf(deviceCaptionPrefix, deviceLine)
+                .filter(String::isNotBlank)
+                .joinToString("\n"),
+        )
     }
 
     private fun stopDeviceTranscription() {
@@ -429,14 +726,14 @@ class MainActivity : AppCompatActivity() {
     private fun startSarvamRecording() {
         if (isSarvamRecording || isDeviceListening || isUploading || isVoipBusy()) return
 
-        val language = binding.languageSpinner.selectedItem as LanguageOption
-        val mode = binding.modeSpinner.selectedItem as OutputMode
+        val language = selectedLanguage()
+        val mode = selectedOutputMode()
         liveSarvamFinalizedLines.clear()
         liveSarvamPartial = ""
         binding.transcriptText.text = ""
         isSarvamRecording = true
         binding.progressBar.isIndeterminate = true
-        binding.statusText.setText(R.string.starting_sarvam_live_transcription)
+        binding.statusText.text = localizedPleaseSpeak()
         updateControls()
 
         liveSarvamSocket = liveSarvamApiClient.open(
@@ -445,10 +742,11 @@ class MainActivity : AppCompatActivity() {
             listener = object : LiveSarvamApiClient.Listener {
                 override fun onReady() = onMain {
                     if (!isSarvamRecording) return@onMain
-                    binding.statusText.setText(R.string.listening_sarvam_live)
+                    binding.statusText.text = localizedPleaseSpeak()
                     recordingExecutor.execute {
                         val result = runCatching {
-                            liveAudioRecorder.capture { audio ->
+                            liveAudioRecorder.capture { audio, level ->
+                                onMain { binding.audioBarsView.setLevel(level * 4f) }
                                 liveSarvamSocket?.let { socket ->
                                     liveSarvamApiClient.sendAudio(socket, audio)
                                 }
@@ -514,12 +812,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopSarvamLiveWithError(message: String) {
+        android.util.Log.e("VaaniCaptions", "Live captions failed: $message")
         isSarvamRecording = false
         liveAudioRecorder.stop()
         liveSarvamSocket?.cancel()
         liveSarvamSocket = null
         binding.progressBar.isIndeterminate = false
         binding.statusText.text = getString(R.string.transcription_failed, message)
+        if (BuildConfig.APP_MODE == "transcribe") {
+            binding.transcriptText.text =
+                "Captions could not start. Check your internet connection and try again."
+        }
         updateControls()
     }
 
@@ -585,13 +888,15 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val language = binding.languageSpinner.selectedItem as LanguageOption
-        val mode = binding.modeSpinner.selectedItem as OutputMode
+        val language = selectedLanguage()
+        val mode = selectedOutputMode()
         isVoipConnecting = true
         callEndedByUser = false
         finalizedCaptionLines.clear()
         partialCaptions.clear()
         binding.transcriptText.text = ""
+        binding.callParticipantText.text = phoneNumber
+        binding.callStateText.setText(R.string.preparing_captioned_call)
         binding.statusText.setText(R.string.preparing_captioned_call)
         binding.progressBar.isIndeterminate = true
         updateControls()
@@ -624,6 +929,10 @@ class MainActivity : AppCompatActivity() {
         phoneNumber: String,
     ) {
         binding.statusText.setText(R.string.connecting_caption_stream)
+        activeVoipSession = session
+        pendingInitialParticipant = phoneNumber
+        binding.callParticipantText.text = phoneNumber
+        binding.callStateText.setText(R.string.preparing_captioned_call)
         captionSocket = voipApiClient.openCaptionSocket(
             session,
             object : VoipApiClient.CaptionListener {
@@ -659,9 +968,8 @@ class MainActivity : AppCompatActivity() {
                 accessToken = session.accessToken,
                 params = mapOf(
                     "To" to phoneNumber,
-                    "LanguageCode" to
-                        (binding.languageSpinner.selectedItem as LanguageOption).streamingCode,
-                    "Mode" to (binding.modeSpinner.selectedItem as OutputMode).apiValue,
+                    "LanguageCode" to selectedLanguage().streamingCode,
+                    "Mode" to selectedOutputMode().apiValue,
                     "CaptionSessionId" to session.sessionId,
                 ),
             )
@@ -672,6 +980,37 @@ class MainActivity : AppCompatActivity() {
                 error.message ?: getString(R.string.unknown_call_error),
             )
             updateControls()
+        }
+    }
+
+    private fun showAddParticipantDialog() {
+        if (!isVoipActive) return
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_PHONE
+            hint = getString(R.string.phone_number_hint)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.add_participant)
+            .setView(input)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.add_participant) { _, _ ->
+                val number = input.text.toString().replace(Regex("[\\s()-]"), "").trim()
+                if (E164_PHONE.matches(number)) inviteParticipant(number)
+                else Toast.makeText(this, R.string.invalid_phone_number, Toast.LENGTH_LONG).show()
+            }
+            .show()
+    }
+
+    private fun inviteParticipant(phoneNumber: String) {
+        val session = activeVoipSession ?: return
+        binding.statusText.text = getString(R.string.adding_participant, phoneNumber)
+        voipApiClient.addParticipant(session.sessionId, phoneNumber) { result ->
+            onMain {
+                binding.statusText.text = result.fold(
+                    onSuccess = { getString(R.string.participant_added, phoneNumber) },
+                    onFailure = { getString(R.string.call_failed, it.message ?: "Could not add person.") },
+                )
+            }
         }
     }
 
@@ -686,6 +1025,9 @@ class MainActivity : AppCompatActivity() {
     private fun clearVoipResources(disconnectCall: Boolean) {
         activeVoipRequest?.cancel()
         activeVoipRequest = null
+        activeVoipSession = null
+        pendingInitialParticipant = null
+        callAudioController.reset()
         captionSocket?.close(1000, "Call ended")
         captionSocket = null
         pendingVoipDeviceFallback = false
@@ -719,8 +1061,22 @@ class MainActivity : AppCompatActivity() {
             partialCaptions[speaker] = line
         }
         val visibleLines = finalizedCaptionLines + partialCaptions.values
-        binding.transcriptText.text = visibleLines.joinToString("\n")
+        showCaptionText(visibleLines.joinToString("\n"))
         updateControls()
+    }
+
+    /**
+     * Keeps the newest caption in view while allowing the user to scroll upward
+     * to read earlier parts of the conversation.
+     */
+    private fun showCaptionText(text: String) {
+        val wasAtBottom = !binding.transcriptScroll.canScrollVertically(1)
+        binding.transcriptText.text = text
+        if (wasAtBottom) {
+            binding.transcriptScroll.post {
+                binding.transcriptScroll.fullScroll(View.FOCUS_DOWN)
+            }
+        }
     }
 
     private fun normalizedPhoneNumber(): String? {
@@ -790,10 +1146,22 @@ class MainActivity : AppCompatActivity() {
             when {
                 isSarvamRecording -> R.string.stop_live_transcription
                 isDeviceListening -> R.string.stop_live_transcription
-                selectedLocalEngine.usesSarvamApi -> R.string.record
                 else -> R.string.start_live_transcription
             },
         )
+        if (BuildConfig.APP_MODE == "transcribe") {
+            binding.transcribePrompt.isVisible = true
+            binding.recordingStatusRow.isVisible = isCapturing
+            binding.transcribePrompt.text = if (isCapturing) {
+                localizedStopTranscription()
+            } else {
+                localizedStartTranscription()
+            }
+            binding.transcribePrompt.setIconResource(
+                if (isCapturing) R.drawable.ic_audio_bars else R.drawable.ic_mic,
+            )
+            binding.cancelButton.text = localizedCancel()
+        }
         binding.cancelButton.isVisible = isCapturing
         binding.cancelButton.isEnabled = !stopping
         binding.languageSpinner.isEnabled = !isCapturing && !isUploading && !voipBusy
@@ -803,7 +1171,22 @@ class MainActivity : AppCompatActivity() {
                 !isCapturing &&
                 !isUploading &&
                 !voipBusy
-        binding.progressBar.isVisible = isCapturing || isUploading || voipBusy
+        binding.callLanguageSpinner.isEnabled = !isCapturing && !isUploading && !voipBusy
+        binding.callModeSpinner.isEnabled = !isCapturing && !isUploading && !voipBusy
+        binding.transcribeScreenButton.isEnabled = !isCapturing && !isUploading && !voipBusy
+        binding.callScreenButton.isEnabled = !isCapturing && !isUploading && !voipBusy
+        binding.callSetupCard.isVisible = !voipBusy
+        binding.activeCallPanel.isVisible = voipBusy
+        binding.endCallButton.isVisible = voipBusy
+        binding.callButton.isVisible = !voipBusy
+        binding.speakerphoneButton.isVisible = !voipBusy
+        binding.callSpeakerButton.text = getString(
+            if (callAudioController.isSpeakerphoneOn) R.string.speaker_on else R.string.speaker_off,
+        )
+        binding.callSpeakerButton.isEnabled = isVoipActive
+        binding.addParticipantButton.isEnabled = isVoipActive
+        binding.progressBar.isVisible =
+            BuildConfig.APP_MODE != "transcribe" && (isCapturing || isUploading || voipBusy)
         binding.callButton.isEnabled = !isUploading && (voipBusy || !isCapturing)
         binding.callButton.setText(
             when {
@@ -825,6 +1208,7 @@ class MainActivity : AppCompatActivity() {
             },
         )
         binding.phoneNumberInput.isEnabled = !isCapturing && !isUploading && !voipBusy
+        binding.callContactButton.isEnabled = !isCapturing && !isUploading && !voipBusy
 
         val hasTranscript = transcriptOrNull() != null
         binding.copyButton.isEnabled = hasTranscript
@@ -853,6 +1237,11 @@ class MainActivity : AppCompatActivity() {
         CALL,
         TRANSCRIPTION,
         SPEAKERPHONE,
+    }
+
+    private enum class AppScreen {
+        TRANSCRIBE,
+        CALL,
     }
 
     private enum class DeviceCaptureMode {

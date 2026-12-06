@@ -38,7 +38,7 @@ class LiveSarvamApiClient(
         listener: Listener,
     ): WebSocket? {
         if (!isConfigured) {
-            listener.onFailure("Live Sarvam transcription is not configured.")
+            listener.onFailure("Captions are not ready. Check your connection and try again.")
             return null
         }
 
@@ -68,7 +68,7 @@ class LiveSarvamApiClient(
                                 .takeIf(String::isNotEmpty)
                                 ?.let { listener.onTranscript(it, json.optString("type") == "final") }
                             "error" -> listener.onFailure(
-                                json.optString("message", "Sarvam live transcription failed."),
+                                json.optString("message", "Live captions could not start."),
                             )
                         }
                     }.onFailure {
@@ -81,7 +81,7 @@ class LiveSarvamApiClient(
                     throwable: Throwable,
                     response: Response?,
                 ) {
-                    listener.onFailure(throwable.message ?: "Live Sarvam connection failed.")
+                    listener.onFailure(throwable.message ?: "Live captions could not connect.")
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {

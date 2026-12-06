@@ -13,7 +13,7 @@ class LiveAudioRecorder {
     private var audioRecord: AudioRecord? = null
 
     @SuppressLint("MissingPermission")
-    fun capture(onAudio: (ByteArray) -> Unit) {
+    fun capture(onAudio: (ByteArray, Float) -> Unit) {
         check(recording.compareAndSet(false, true)) { "A recording is already in progress." }
 
         val minimumBuffer = AudioRecord.getMinBufferSize(
@@ -46,7 +46,10 @@ class LiveAudioRecorder {
             val buffer = ByteArray(CHUNK_BYTES)
             while (recording.get()) {
                 when (val count = recorder.read(buffer, 0, buffer.size)) {
-                    in 1..buffer.size -> onAudio(buffer.copyOf(count))
+                    in 1..buffer.size -> {
+                        val audio = buffer.copyOf(count)
+                        onAudio(audio, audioLevel(audio))
+                    }
                     AudioRecord.ERROR_INVALID_OPERATION -> error("Invalid microphone operation.")
                     AudioRecord.ERROR_BAD_VALUE -> error("Invalid microphone buffer.")
                     AudioRecord.ERROR_DEAD_OBJECT -> error("The microphone connection was lost.")
@@ -64,6 +67,20 @@ class LiveAudioRecorder {
 
     fun stop() {
         recording.set(false)
+    }
+
+    private fun audioLevel(audio: ByteArray): Float {
+        var total = 0.0
+        var sampleCount = 0
+        var index = 0
+        while (index + 1 < audio.size) {
+            val sample = ((audio[index + 1].toInt() shl 8) or (audio[index].toInt() and 0xff))
+            total += sample.toDouble() * sample
+            sampleCount++
+            index += 2
+        }
+        return if (sampleCount == 0) 0f else
+            (kotlin.math.sqrt(total / sampleCount) / Short.MAX_VALUE).toFloat()
     }
 
     companion object {

@@ -115,6 +115,37 @@ class VoipApiClient(
         }
     }
 
+    fun addParticipant(
+        sessionId: String,
+        phoneNumber: String,
+        onResult: (Result<Unit>) -> Unit,
+    ): Call? {
+        val body = JSONObject()
+            .put("sessionId", sessionId)
+            .put("phoneNumber", phoneNumber)
+            .toString()
+            .toRequestBody(JSON_MEDIA_TYPE)
+        val request = Request.Builder()
+            .url("${backendUrl.trimEnd('/')}/api/call-participant")
+            .header(DEMO_KEY_HEADER, demoKey)
+            .post(body)
+            .build()
+        return client.newCall(request).also { call ->
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, exception: IOException) {
+                    onResult(Result.failure(exception))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use {
+                        if (it.isSuccessful) onResult(Result.success(Unit))
+                        else onResult(Result.failure(IOException(serverMessage(it.body?.string().orEmpty(), it.code))))
+                    }
+                }
+            })
+        }
+    }
+
     fun openCaptionSocket(
         session: Session,
         listener: CaptionListener,
