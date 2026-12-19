@@ -195,9 +195,8 @@ app.post("/twiml/voice", validateTwilioHttpRequest, (request, response) => {
   const start = twiml.start();
   const stream = start.stream({
     url: `${publicWebSocketBase}/twilio-media`,
-    // Only the remote PSTN participant is captioned. In this call topology,
-    // Twilio's outbound track is the audio sent toward the Android client.
-    track: "outbound_track",
+    // The client microphone and the audio heard by the client arrive on separate tracks.
+    track: "both_tracks",
   });
   stream.parameter({ name: "CaptionSessionId", value: sessionId });
 
@@ -268,13 +267,14 @@ server.on("upgrade", (request, socket, head) => {
     const mode = ALLOWED_MODES.has(requestUrl.searchParams.get("mode"))
       ? requestUrl.searchParams.get("mode")
       : "transcribe";
+    const speechOnly = requestUrl.searchParams.get("speechOnly") === "true";
 
     localTranscriptionWebSocketServer.handleUpgrade(request, socket, head, (webSocket) => {
       localTranscriptionWebSocketServer.emit(
         "connection",
         webSocket,
         request,
-        { languageCode, mode },
+        { languageCode, mode, speechOnly },
       );
     });
     return;
@@ -296,7 +296,7 @@ captionWebSocketServer.on("connection", (webSocket, _request, session) => {
 
 localTranscriptionWebSocketServer.on(
   "connection",
-  (clientSocket, _request, { languageCode, mode }) => {
+  (clientSocket, _request, { languageCode, mode, speechOnly }) => {
     const sarvamSocket = new WebSocket(
       `wss://api.sarvam.ai/speech-to-text-realtime/ws?${new URLSearchParams({
         language_code: languageCode,
@@ -304,19 +304,28 @@ localTranscriptionWebSocketServer.on(
         mode,
         encoding: "linear16",
         sample_rate: "16000",
-        endpointing: "vad",
+        stream_type: "fast",
+        endpointing: speechOnly ? "manual" : "vad",
+        ...(speechOnly ? {} : { silence_duration_ms: "500" }),
       }).toString()}`,
       { headers: { "api-subscription-key": process.env.SARVAM_API_KEY } },
     );
     const bufferedAudio = [];
     let closed = false;
+    let audioSecondsSent = 0;
+    let endTimeout;
+
+    const forwardAudio = (audio) => {
+      sendAudio(sarvamSocket, audio);
+      audioSecondsSent += Buffer.from(audio, "base64").length / 32_000;
+    };
 
     const closeSarvam = () => {
       if (closed) return;
       closed = true;
       if (sarvamSocket.readyState === WebSocket.OPEN) {
         sarvamSocket.send(JSON.stringify({ event: "end" }));
-        sarvamSocket.close(1000, "Local transcription stopped");
+        endTimeout = setTimeout(() => sarvamSocket.close(1000, "Local transcription stopped"), 5_000);
       } else if (sarvamSocket.readyState === WebSocket.CONNECTING) {
         sarvamSocket.terminate();
       }
@@ -324,13 +333,22 @@ localTranscriptionWebSocketServer.on(
 
     sarvamSocket.on("open", () => {
       logEvent("local_sarvam_stream_connected", { languageCode, mode });
-      sendJson(clientSocket, { type: "ready" });
-      for (const audio of bufferedAudio.splice(0)) sendAudio(sarvamSocket, audio);
+      sendJson(clientSocket, { type: "ready", speechOnly });
+      for (const audio of bufferedAudio.splice(0)) forwardAudio(audio);
     });
     sarvamSocket.on("message", (rawMessage) => {
       const message = parseJson(rawMessage);
       if (!message) return;
       const eventType = String(message.type || message.event || "");
+      if (eventType === "session.end") {
+        logEvent("local_sarvam_usage", {
+          speechOnly,
+          audioSecondsSent: Number(audioSecondsSent.toFixed(2)),
+          billedAudioSeconds: message.audio_duration_s ?? null,
+        });
+        if (closed) sarvamSocket.close(1000, "Local transcription stopped");
+        return;
+      }
       if (eventType === "error") {
         sendJson(clientSocket, {
           type: "error",
@@ -356,19 +374,32 @@ localTranscriptionWebSocketServer.on(
     });
     sarvamSocket.on("close", () => {
       closed = true;
-      logEvent("local_sarvam_stream_closed", { languageCode, mode });
+      clearTimeout(endTimeout);
+      logEvent("local_sarvam_stream_closed", {
+        languageCode,
+        mode,
+        speechOnly,
+        audioSecondsSent: Number(audioSecondsSent.toFixed(2)),
+      });
       if (clientSocket.readyState === WebSocket.OPEN) clientSocket.close(1000, "Sarvam closed");
     });
 
     clientSocket.on("message", (rawMessage) => {
       const message = parseJson(rawMessage);
-      if (!message || message.event !== "audio_input" || typeof message.audio !== "string") return;
+      if (!message) return;
+      if (speechOnly && ["speech_start", "speech_end", "ping"].includes(message.event)) {
+        if (sarvamSocket.readyState === WebSocket.OPEN) {
+          sarvamSocket.send(JSON.stringify({ event: message.event }));
+        }
+        return;
+      }
+      if (message.event !== "audio_input" || typeof message.audio !== "string") return;
       if (message.audio.length > MAX_LOCAL_AUDIO_MESSAGE_BYTES) {
         clientSocket.close(1009, "Audio message too large");
         return;
       }
       if (sarvamSocket.readyState === WebSocket.OPEN) {
-        sendAudio(sarvamSocket, message.audio);
+        forwardAudio(message.audio);
       } else if (sarvamSocket.readyState === WebSocket.CONNECTING &&
           bufferedAudio.length < MAX_BUFFERED_AUDIO_MESSAGES) {
         bufferedAudio.push(message.audio);
@@ -409,7 +440,7 @@ mediaWebSocketServer.on("connection", (twilioSocket) => {
     if (message.event === "media" && session) {
       const track = message.media?.track;
       const audio = message.media?.payload;
-      if (!audio || track !== "outbound") return;
+      if (!audio || (track !== "outbound" && track !== "inbound")) return;
 
       let sarvamStream = sarvamStreams.get(track);
       if (!sarvamStream) {
@@ -446,8 +477,9 @@ function createSarvamStream(session, track) {
     mode: session.mode,
     encoding: "mulaw",
     sample_rate: "8000",
-    stream_type: "balanced",
+    stream_type: "fast",
     endpointing: "vad",
+    silence_duration_ms: "500",
   });
   const socket = new WebSocket(
     `wss://api.sarvam.ai/speech-to-text-realtime/ws?${query.toString()}`,
@@ -506,7 +538,7 @@ function createSarvamStream(session, track) {
 
     broadcast(session, {
       type: "caption",
-      speaker: "caller",
+      speaker: track === "inbound" ? "you" : "caller",
       text,
       isFinal,
       language:
