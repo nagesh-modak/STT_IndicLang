@@ -150,6 +150,7 @@ app.post("/api/mobile-session", requireDemoKey, (request, response) => {
 app.post("/api/call-participant", requireDemoKey, async (request, response) => {
   const session = sessions.get(String(request.body.sessionId || ""));
   const destination = normalizeE164(request.body.phoneNumber);
+  const initial = request.body.initial === true;
   if (!session || !destination) {
     response.status(400).json({ error: "Invalid call session or phone number." });
     return;
@@ -163,15 +164,24 @@ app.post("/api/call-participant", requireDemoKey, async (request, response) => {
         from: process.env.TWILIO_CALLER_ID,
         to: destination,
         endConferenceOnExit: false,
+        ...(initial ? {
+          statusCallback: `${PUBLIC_BASE_URL}/twilio/call-status?sessionId=${encodeURIComponent(session.id)}`,
+          statusCallbackEvent: ["initiated", "ringing", "answered", "completed"],
+        } : {}),
       });
+    if (initial) session.initialParticipantCallSid = participant.callSid;
     logEvent("conference_participant_added", {
       session: sessionRef(session),
       participant: participant.callSid,
+      initial,
     });
     response.json({ ok: true });
   } catch (error) {
     console.error("Could not add conference participant:", error.message);
-    response.status(502).json({ error: "Could not call that participant." });
+    response.status(502).json({
+      error: error.code ? `Could not call that participant (Twilio ${error.code}).`
+        : "Could not call that participant.",
+    });
   }
 });
 
@@ -211,6 +221,26 @@ app.post("/twiml/voice", validateTwilioHttpRequest, (request, response) => {
   );
 
   response.type("text/xml").send(twiml.toString());
+});
+
+app.post("/twilio/call-status", validateTwilioHttpRequest, (request, response) => {
+  const session = sessions.get(String(request.query.sessionId || ""));
+  const callSid = String(request.body.CallSid || "");
+  const status = String(request.body.CallStatus || "");
+  if (!session || !callSid ||
+      (session.initialParticipantCallSid && session.initialParticipantCallSid !== callSid)) {
+    response.sendStatus(200);
+    return;
+  }
+  if (!session.initialParticipantCallSid) session.initialParticipantCallSid = callSid;
+  logEvent("initial_participant_status", {
+    session: sessionRef(session),
+    participant: callSid,
+    status,
+    errorCode: request.body.ErrorCode || null,
+  });
+  broadcast(session, { type: "call_status", status });
+  response.sendStatus(200);
 });
 
 app.use((error, _request, response, _next) => {
