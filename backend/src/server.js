@@ -79,20 +79,6 @@ app.get("/health", (_request, response) => {
   response.json({ ok: true });
 });
 
-app.get("/api/twilio-auth-check", requireDemoKey, async (_request, response) => {
-  response.set("Cache-Control", "no-store");
-  try {
-    await twilioClient.conferences.list({ limit: 1 });
-    response.json({ ok: true });
-  } catch (error) {
-    response.status(502).json({
-      ok: false,
-      status: error.status || null,
-      code: error.code || null,
-    });
-  }
-});
-
 app.post("/api/mobile-session", requireDemoKey, (request, response) => {
   const identity = sanitizeIdentity(request.body.identity);
   const languageCode = sanitizeLanguage(request.body.languageCode);
@@ -192,9 +178,13 @@ app.post("/api/call-participant", requireDemoKey, async (request, response) => {
     response.json({ ok: true });
   } catch (error) {
     console.error("Could not add conference participant:", error.message);
+    const complianceApprovalRequired = error.code === 20003 &&
+      /Primary compliance profile is not approved/i.test(error.message || "");
     response.status(502).json({
-      error: error.code ? `Could not call that participant (Twilio ${error.code}).`
-        : "Could not call that participant.",
+      error: complianceApprovalRequired
+        ? "Twilio requires an approved primary compliance profile in Trust Hub before placing calls."
+        : error.code ? `Could not call that participant (Twilio ${error.code}).`
+          : "Could not call that participant.",
     });
   }
 });
