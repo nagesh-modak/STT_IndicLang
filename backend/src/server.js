@@ -79,6 +79,20 @@ app.get("/health", (_request, response) => {
   response.json({ ok: true });
 });
 
+app.get("/api/twilio-auth-check", requireDemoKey, async (_request, response) => {
+  response.set("Cache-Control", "no-store");
+  try {
+    await twilioClient.conferences.list({ limit: 1 });
+    response.json({ ok: true });
+  } catch (error) {
+    response.status(502).json({
+      ok: false,
+      status: error.status || null,
+      code: error.code || null,
+    });
+  }
+});
+
 app.post("/api/mobile-session", requireDemoKey, (request, response) => {
   const identity = sanitizeIdentity(request.body.identity);
   const languageCode = sanitizeLanguage(request.body.languageCode);
